@@ -285,7 +285,9 @@ func TestAntigravityCatalogTightensUnchangedTranscript(t *testing.T) {
 	if withheld, unplaced := f.a.busCheckPlacement(ctx, s); !withheld || !unplaced {
 		t.Fatalf("stale catalog withheld = %v, unplaced = %v", withheld, unplaced)
 	}
-	f.once()
+	if err := f.a.admitUpload(ctx, spec); err != nil {
+		t.Fatal(err)
+	}
 	if withheld, unplaced := f.a.busCheckPlacement(ctx, s); !withheld || unplaced {
 		t.Fatalf("denied session withheld = %v, unplaced = %v", withheld, unplaced)
 	}
@@ -371,7 +373,7 @@ func TestAntigravityQuietChildAnnouncesChangedLineage(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(`CREATE TABLE conversation_summaries (
+	if _, err := db.Exec(`PRAGMA journal_mode=WAL; CREATE TABLE conversation_summaries (
 		conversation_id TEXT PRIMARY KEY, workspace_uris TEXT, title TEXT, parent_conversation_id TEXT, nesting_depth INTEGER
 	)`); err != nil {
 		t.Fatal(err)
@@ -416,8 +418,29 @@ func TestAntigravityQuietChildAnnouncesChangedLineage(t *testing.T) {
 		t.Fatalf("initial child spec = %+v, found = %v", original, ok)
 	}
 
+	// Activity in another conversation changes the WAL even though this
+	// queued child's placement and lineage are unchanged.
+	if _, err := db.Exec(`UPDATE conversation_summaries SET title = 'renamed' WHERE conversation_id = ?`, after); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.a.admitUpload(ctx, original); err != nil {
+		t.Fatalf("queued child after unrelated catalog write: %v", err)
+	}
+	if auth, err := f.a.authorizeCapture(ctx, original); err != nil {
+		t.Fatalf("capture after unrelated catalog write: %v", err)
+	} else {
+		auth.Release()
+	}
+
 	if _, err := db.Exec(`UPDATE conversation_summaries SET parent_conversation_id = ? WHERE conversation_id = ?`, after, agySession); err != nil {
 		t.Fatal(err)
+	}
+	if err := f.a.admitUpload(ctx, original); err != nil {
+		t.Fatal(err)
+	}
+	if auth, err := f.a.authorizeCapture(ctx, original); err == nil {
+		auth.Release()
+		t.Fatal("stale child lineage authorized for upload")
 	}
 	f.once()
 	assertLineage(after, 1)
@@ -425,10 +448,6 @@ func TestAntigravityQuietChildAnnouncesChangedLineage(t *testing.T) {
 	if !ok || updated.AntigravityLineage == nil ||
 		updated.AntigravityLineage.ParentSessionID != after || updated.AntigravityLineage.Depth != 1 {
 		t.Fatalf("quiet child spec = %+v, found = %v", updated, ok)
-	}
-	if auth, err := f.a.authorizeCapture(ctx, original); err == nil {
-		auth.Release()
-		t.Fatal("stale child lineage authorized for upload")
 	}
 	if auth, err := f.a.authorizeCapture(ctx, updated); err != nil {
 		t.Fatalf("updated child lineage: %v", err)

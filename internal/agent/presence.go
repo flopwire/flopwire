@@ -1108,14 +1108,8 @@ func (a *Agent) BusPlace(ctx context.Context, session string) error {
 		tracked := t != nil && t.src.Agent == transcript.AgentAntigravity && t.src.SessionKey == session
 		a.mu.Unlock()
 		if tracked {
-			if !a.antigravityCatalogCurrent() {
-				a.refreshAntigravityMetadata(ctx, &found{})
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				if !a.antigravityCatalogCurrent() {
-					return errAntigravityCatalogPending
-				}
+			if err := a.ensureAntigravityCatalog(ctx); err != nil {
+				return err
 			}
 			a.mu.Lock()
 			indexed := t.indexedWith != ""

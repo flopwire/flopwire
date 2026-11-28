@@ -199,8 +199,8 @@ func TestUnknownPolicyBlocksAlreadyQueuedSchedulerUpload(t *testing.T) {
 	f.restart()
 	checked := make(chan struct{})
 	var once sync.Once
-	sc.SetAdmission(func(sp devicesync.SourceSpec) error {
-		err := f.a.admitUpload(sp)
+	sc.SetAdmission(func(ctx context.Context, sp devicesync.SourceSpec) error {
+		err := f.a.admitUpload(ctx, sp)
 		once.Do(func() { close(checked) })
 		return err
 	})

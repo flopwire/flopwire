@@ -894,12 +894,12 @@ func (a *Agent) loadStoreModes(ctx context.Context, d *storeState, pv *policyVie
 // ErrPolicyUnknown reports a temporary collection and upload pause, not a deny.
 var ErrPolicyUnknown = errors.New("agent: collection and uploads paused until current authority collection policy is known")
 
-func (a *Agent) admitUpload(spec devicesync.SourceSpec) error {
+func (a *Agent) admitUpload(ctx context.Context, spec devicesync.SourceSpec) error {
 	if a.policy().readiness == policyUnknown {
 		return ErrPolicyUnknown
 	}
-	if spec.Agent == transcript.AgentAntigravity && a.cfg.AntigravityRoot != "" && !a.antigravityCatalogCurrent() {
-		return errAntigravityCatalogPending
+	if spec.Agent == transcript.AgentAntigravity && a.cfg.AntigravityRoot != "" {
+		return a.ensureAntigravityCatalog(ctx)
 	}
 	return nil
 }
