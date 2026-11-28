@@ -438,12 +438,12 @@ func TestAntigravityQuietChildAnnouncesChangedLineage(t *testing.T) {
 	if err := f.a.admitUpload(ctx, original); err != nil {
 		t.Fatal(err)
 	}
-	assertLineage(after, 1)
 	if auth, err := f.a.authorizeCapture(ctx, original); err == nil {
 		auth.Release()
 		t.Fatal("stale child lineage authorized for upload")
 	}
 	f.once()
+	assertLineage(after, 1)
 	updated, ok := f.rec.spec(path)
 	if !ok || updated.AntigravityLineage == nil ||
 		updated.AntigravityLineage.ParentSessionID != after || updated.AntigravityLineage.Depth != 1 {

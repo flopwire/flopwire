@@ -33,17 +33,17 @@ import (
 // packages competing for the CPUs, 2s and 3s limits failed.
 const eventLimit = 15 * time.Second
 
-func TestLiveAppendIsFindableAndUploaded(t *testing.T) {
-	f := newFixture(t, "-")
+func newTestUploadScheduler(t *testing.T, f *fixture) (*devicesync.Scheduler, *synctest.Server) {
+	t.Helper()
 	srv := synctest.New("tok")
 	h := httptest.NewServer(srv)
-	defer h.Close()
+	t.Cleanup(h.Close)
 
 	sdb, err := sql.Open("sqlite", "file:"+f.store.Path()+"?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sdb.Close()
+	t.Cleanup(func() { sdb.Close() })
 	sdb.SetMaxOpenConns(1)
 	st, err := devicesync.NewStore(sdb)
 	if err != nil {
@@ -58,8 +58,13 @@ func TestLiveAppendIsFindableAndUploaded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sy.Close()
-	sched := devicesync.NewScheduler(sy, devicesync.SchedulerConfig{})
+	t.Cleanup(sy.Close)
+	return devicesync.NewScheduler(sy, devicesync.SchedulerConfig{}), srv
+}
+
+func TestLiveAppendIsFindableAndUploaded(t *testing.T) {
+	f := newFixture(t, "-")
+	sched, srv := newTestUploadScheduler(t, f)
 
 	f.cfg.Sync, f.cfg.Sweep = sched, time.Hour // appends reach the index through the fast lane only
 	f.a = New(f.store, f.cfg)
@@ -115,6 +120,43 @@ func TestLiveAppendIsFindableAndUploaded(t *testing.T) {
 	waitFor(t, func() bool {
 		desc, _, ok := srv.Source(orphan, oid.ID.String())
 		return ok && desc.Parent != nil && desc.Parent.Path != ""
+	})
+}
+
+func TestQueuedAntigravityUploadRefreshesCatalogWithoutSweep(t *testing.T) {
+	f := newFixture(t, "-")
+	sched, srv := newTestUploadScheduler(t, f)
+	f.cfg.Sync = sched
+	f.cfg.AntigravityRoot = f.path("brain")
+	f.restart()
+	path := antigravityPath(f.cfg.AntigravityRoot, agySession)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(agyInput), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeAntigravityWorkspace(t, f.home, f.home)
+	f.once() // Index and queue the source before the catalog changes.
+	appendFile(t, f.path("cache/conversation_metadata.json"), "\n")
+	if f.a.antigravityCatalogCurrent() {
+		t.Fatal("catalog write did not invalidate the snapshot")
+	}
+	id, err := transcript.StatIdentity(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCtx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- sched.Run(runCtx) }()
+	defer func() { cancel(); <-done }()
+	waitFor(t, func() bool {
+		_, generation, ok := srv.Source(path, id.ID.String())
+		if !ok {
+			return false
+		}
+		data, err := srv.Reconstruct(path, id.ID.String(), generation)
+		return err == nil && string(data) == agyInput
 	})
 }
 
