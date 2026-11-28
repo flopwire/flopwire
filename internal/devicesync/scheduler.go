@@ -129,7 +129,7 @@ type Scheduler struct {
 	halted         error               // a permanent error (TLS pin mismatch): no flush until Repin succeeds
 	recheck        bool                // Recheck asked for a Repin now
 	repinAt        time.Time           // while halted: the next periodic Repin
-	admission      func(SourceSpec) error
+	admission      func(context.Context, SourceSpec) error
 	filter         func(SourceSpec) bool
 	bound          func(SourceSpec) (int64, bool)
 	authorize      func(context.Context, SourceSpec) (*CaptureAuthorization, error)
@@ -137,7 +137,7 @@ type Scheduler struct {
 
 // SetAdmission installs a temporary readiness check before filtering or capture.
 // An error retains the job for retry; a filter rejection instead discards it.
-func (s *Scheduler) SetAdmission(fn func(SourceSpec) error) {
+func (s *Scheduler) SetAdmission(fn func(context.Context, SourceSpec) error) {
 	s.mu.Lock()
 	s.admission = fn
 	s.mu.Unlock()
@@ -568,7 +568,7 @@ func (s *Scheduler) perform(ctx context.Context, path string, j *job, epoch uint
 	admission := s.admission
 	s.mu.Unlock()
 	if admission != nil {
-		if err := admission(j.spec); err != nil {
+		if err := admission(ctx, j.spec); err != nil {
 			r.err = err
 			return r
 		}

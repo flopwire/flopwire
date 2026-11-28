@@ -68,7 +68,7 @@ func TestForeignAdminCacheOwnerPausesOfflineRestart(t *testing.T) {
 			if filter == nil || filter(queued) {
 				t.Fatal("foreign cache allowed an old queued upload before the startup pass")
 			}
-			if err := f.a.admitUpload(queued); !errors.Is(err, ErrPolicyUnknown) {
+			if err := f.a.admitUpload(t.Context(), queued); !errors.Is(err, ErrPolicyUnknown) {
 				t.Fatalf("queued upload admission = %v", err)
 			}
 			if err := f.a.Once(ctx); !errors.Is(err, ErrPolicyUnknown) {

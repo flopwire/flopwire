@@ -137,6 +137,21 @@ func (a *Agent) antigravityCatalogCurrent() bool {
 	return err == nil && a.agyCatalog.ready && stamp == a.agyCatalog.stamp
 }
 
+// A queued upload or send can reconcile a vendor write before the next sweep.
+func (a *Agent) ensureAntigravityCatalog(ctx context.Context) error {
+	if a.antigravityCatalogCurrent() {
+		return nil
+	}
+	a.refreshAntigravityMetadata(ctx, &found{})
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !a.antigravityCatalogCurrent() {
+		return errAntigravityCatalogPending
+	}
+	return nil
+}
+
 func (a *Agent) antigravityMetadata(_ context.Context, id string) (antigravity.Metadata, error) {
 	a.mu.Lock()
 	catalog := a.agyCatalog

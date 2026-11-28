@@ -412,7 +412,7 @@ func New(store *localindex.Store, cfg Config) *Agent {
 	}
 	a.refreshCowork(context.Background())
 	if admission, ok := cfg.Sync.(interface {
-		SetAdmission(func(devicesync.SourceSpec) error)
+		SetAdmission(func(context.Context, devicesync.SourceSpec) error)
 	}); ok {
 		admission.SetAdmission(a.admitUpload)
 	}
