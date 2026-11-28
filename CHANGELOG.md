@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/flopwire/flopwire/compare/v0.5.2...v0.6.0) (2026-11-28)
+
+
+### Features
+
+* wake idle Antigravity conversations in tmux ([#478](https://github.com/flopwire/flopwire/issues/478)) ([f87b458](https://github.com/flopwire/flopwire/commit/f87b458df0967d2924d8d5516e71b6646b6fcac9))
+
 ## [0.5.2](https://github.com/flopwire/flopwire/compare/v0.5.1...v0.5.2) (2026-11-27)
 
 
