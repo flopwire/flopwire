@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.1](https://github.com/flopwire/flopwire/compare/v0.6.0...v0.6.1) (2026-11-28)
+
+
+### Bug Fixes
+
+* **agent:** refresh the Antigravity catalog before upload admission ([#481](https://github.com/flopwire/flopwire/issues/481)) ([f2b4dc3](https://github.com/flopwire/flopwire/commit/f2b4dc37a3962df4c2eb4b55b19f1a501449137a))
+
 ## [0.6.0](https://github.com/flopwire/flopwire/compare/v0.5.2...v0.6.0) (2026-11-28)
 
 
