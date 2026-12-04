@@ -671,7 +671,22 @@ func (r *retriever) mcpInstructions() string {
 	return instructions
 }
 
+// serveMCP serves requests from in until it ends or ctx is cancelled. The
+// read of in cannot be interrupted, so a cancelled server returns without
+// waiting for it: a harness that keeps the pipe open after SIGTERM would
+// otherwise hold the process forever.
 func serveMCP(ctx context.Context, r *retriever, in io.Reader, out io.Writer) error {
+	done := make(chan error, 1)
+	go func() { done <- serveMCPLines(ctx, r, in, out) }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return nil
+	}
+}
+
+func serveMCPLines(ctx context.Context, r *retriever, in io.Reader, out io.Writer) error {
 	br := bufio.NewReaderSize(in, 64<<10)
 	var wmu sync.Mutex
 	enc := json.NewEncoder(out)
