@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.2](https://github.com/flopwire/flopwire/compare/v0.6.1...v0.6.2) (2026-12-04)
+
+
+### Bug Fixes
+
+* exit flopwire mcp on SIGTERM while stdin stays open ([#483](https://github.com/flopwire/flopwire/issues/483)) ([42d49cb](https://github.com/flopwire/flopwire/commit/42d49cb9fe690ec386541c31472bea89f4d114f3))
+
 ## [0.6.1](https://github.com/flopwire/flopwire/compare/v0.6.0...v0.6.1) (2026-11-28)
 
 
