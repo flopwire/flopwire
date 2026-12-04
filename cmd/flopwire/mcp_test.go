@@ -240,3 +240,27 @@ func TestMCPUnproductiveGrepTimeoutOnWire(t *testing.T) {
 		t.Fatalf("got %d grep and %d search responses", len(seen), searchResponses)
 	}
 }
+
+// A harness can keep the server's stdin open after it signals it. A
+// cancelled server must return anyway, not wait for a line that never comes.
+func TestMCPReturnsWhenCancelledWithStdinStillOpen(t *testing.T) {
+	in, feed := io.Pipe()
+	defer feed.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- serveMCP(ctx, &retriever{backend: &outcomeBackend{}}, in, io.Discard) }()
+	select {
+	case err := <-done:
+		t.Fatalf("server returned before cancellation: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("cancelled server returned %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not return after cancellation while stdin stayed open")
+	}
+}
