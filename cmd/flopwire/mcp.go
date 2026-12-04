@@ -653,11 +653,6 @@ func mcpError(name string, err error) string {
 	return msg
 }
 
-// serveMCP answers JSON-RPC requests, one per line, until in ends. Tool
-// calls run concurrently (at most maxConcurrent at once), so a slow query
-// never blocks ping or other calls; notifications/cancelled cancels a
-// call, which then sends no response. A line longer than maxLine gets a
-// JSON-RPC error and the server reads on.
 // mcpInstructions is r's MCP instructions: mcpInstructions unless r
 // carries its own.
 func (r *retriever) mcpInstructions() string {
@@ -674,7 +669,8 @@ func (r *retriever) mcpInstructions() string {
 // serveMCP serves requests from in until it ends or ctx is cancelled. The
 // read of in cannot be interrupted, so a cancelled server returns without
 // waiting for it: a harness that keeps the pipe open after SIGTERM would
-// otherwise hold the process forever.
+// otherwise hold the process forever. Calls still running at cancellation
+// are abandoned, and the caller may close r under them.
 func serveMCP(ctx context.Context, r *retriever, in io.Reader, out io.Writer) error {
 	done := make(chan error, 1)
 	go func() { done <- serveMCPLines(ctx, r, in, out) }()
@@ -682,10 +678,20 @@ func serveMCP(ctx context.Context, r *retriever, in io.Reader, out io.Writer) er
 	case err := <-done:
 		return err
 	case <-ctx.Done():
-		return nil
+		select {
+		case err := <-done:
+			return err
+		default:
+			return nil
+		}
 	}
 }
 
+// serveMCPLines answers JSON-RPC requests, one per line, until in ends. Tool
+// calls run concurrently (at most maxConcurrent at once), so a slow query
+// never blocks ping or other calls; notifications/cancelled cancels a
+// call, which then sends no response. A line longer than maxLine gets a
+// JSON-RPC error and the server reads on.
 func serveMCPLines(ctx context.Context, r *retriever, in io.Reader, out io.Writer) error {
 	br := bufio.NewReaderSize(in, 64<<10)
 	var wmu sync.Mutex
