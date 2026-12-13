@@ -53,3 +53,30 @@ func TestNativeWakeUpdaterCleanupRefusesUnrelatedProcess(t *testing.T) {
 		t.Fatalf("unrelated process must be left untouched: %v", err)
 	}
 }
+
+func TestProbeMakeDirShortensCodexNativeWakeSocketPath(t *testing.T) {
+	longDir := filepath.Join(t.TempDir(), strings.Repeat("nested-scratch-segment/", 4), "dir")
+	if err := os.MkdirAll(longDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", longDir)
+
+	var p prober
+	if err := p.makeDir(true); err != nil {
+		t.Fatalf("makeDir(true) with default dir under long TMPDIR: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(p.dir) })
+	if sock := codexControlSocketPath(p.dir); len(sock) > maxProbeUnixSocketPath {
+		t.Fatalf("codex control socket %q is %d bytes (> %d)", sock, len(sock), maxProbeUnixSocketPath)
+	}
+
+	p2 := prober{o: probeOpts{dir: longDir}}
+	if err := p2.makeDir(true); err == nil || !strings.Contains(err.Error(), "app-server-control.sock") || !strings.Contains(err.Error(), "--dir") {
+		t.Fatalf("makeDir(true) with too-long --dir = %v, want error naming app-server-control.sock and --dir", err)
+	}
+
+	p3 := prober{o: probeOpts{dir: longDir}}
+	if err := p3.makeDir(false); err != nil {
+		t.Fatalf("makeDir(false) with long --dir: %v", err)
+	}
+}

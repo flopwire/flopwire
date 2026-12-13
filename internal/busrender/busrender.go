@@ -18,6 +18,7 @@
 package busrender
 
 import (
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"strings"
@@ -183,6 +184,19 @@ func Size(e busproto.Envelope) int {
 	return EncodedLen(Render(e, ex, 0))
 }
 
+// invalidUTF8EncodedLen is the length encoding/json (without HTML escaping)
+// writes for a single invalid UTF-8 byte: 6 ("\ufffd") on Go 1.26 and
+// earlier, 3 (literal UTF-8 U+FFFD) on Go 1.27+.
+var invalidUTF8EncodedLen = func() int {
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode("\xff"); err != nil {
+		return 6
+	}
+	return b.Len() - 3 // quotes and trailing newline
+}()
+
 // EncodedLen is the length of s inside a JSON string as the hook encodes
 // it (encoding/json without HTML escaping).
 func EncodedLen(s string) int {
@@ -204,7 +218,7 @@ func EncodedLen(s string) int {
 		r, size := utf8.DecodeRuneInString(s[i:])
 		switch {
 		case r == utf8.RuneError && size == 1:
-			n += 6 // \ufffd
+			n += invalidUTF8EncodedLen
 		case r == '\u2028' || r == '\u2029':
 			n += 6
 		default:
