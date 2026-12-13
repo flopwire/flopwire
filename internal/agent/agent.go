@@ -366,11 +366,14 @@ type Agent struct {
 	// openFiles lists the files a process has open; nil when unknown,
 	// also when ctx ends first.
 	openFiles func(ctx context.Context, pid int) []string
-	// codexWriter probes a Codex writer lock (codexlock.go); tests replace it.
-	codexWriter func(lock string) int
-	now         func() time.Time
-	rollouts    rolloutState // Codex busy or idle, by rollout
-	turns       hookTurns    // busy or idle from hook events, by session
+	// codexWriter overrides Codex writer lock probing in tests; nil uses the
+	// batched codexWritersWithRetry probe. codexLockRetry may be set in tests.
+	codexWriter    func(lock string) int
+	codexLockRetry func(attempt int) bool
+	codexLockMu    sync.Mutex
+	now            func() time.Time
+	rollouts       rolloutState // Codex busy or idle, by rollout
+	turns          hookTurns    // busy or idle from hook events, by session
 }
 
 // Stats counts the agent's work since start.
@@ -389,7 +392,7 @@ func New(store *localindex.Store, cfg Config) *Agent {
 		initializedAt: time.Now(), targets: map[string]*target{}, stubbed: map[string]bool{}, notified: map[string]bool{},
 		wake: make(chan struct{}, 1), discovered: make(chan struct{}), pol: &policyView{},
 		places: map[placeKey]placed{}, folders: map[string]string{}, phys: map[string]string{}, wtCache: map[string]wtScan{},
-		pidAlive: processAlive, procStart: processStart, procName: local.ProcName, openFiles: local.OpenFiles, codexWriter: codexWriter, now: time.Now}
+		pidAlive: processAlive, procStart: processStart, procName: local.ProcName, openFiles: local.OpenFiles, now: time.Now}
 	a.antigravity = &antigravity.Parser{Lines: transcript.LineReaderOptions{Budget: budget}, LookupMetadata: a.antigravityMetadata}
 	a.coworkParser = &claude.Parser{FS: cowork.FS{Root: cfg.CoworkRoot}, Lines: transcript.LineReaderOptions{Budget: budget}}
 	a.desktopCodeParser = &claude.Parser{FS: cowork.FS{Root: cfg.DesktopCodeRoot}, Lines: transcript.LineReaderOptions{Budget: budget}}

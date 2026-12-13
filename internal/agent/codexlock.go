@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -25,23 +26,64 @@ const (
 // (codex exec), so its existence says nothing.
 //
 // Every Codex writer takes the directory's .coordination.lock before it
-// tries the thread lock, and so does its cleanup. The probe does the
-// same: it takes the coordination lock without waiting (busy: unknown
-// this time), then tries a shared lock on the thread file without waiting
-// (refused: held), and lets both go at once. A Codex that starts meanwhile
-// waits on the coordination lock for those microseconds; it is never
-// refused its thread. Without a coordination file (a Codex from before
-// it) the state is unknown. Nothing is written.
+// tries the thread lock, and so does its cleanup. codexWriters takes the
+// coordination lock once (with a brief bounded retry on EWOULDBLOCK, else
+// unknown this time) and probes every thread lock file without waiting
+// (refused: held), then releases it. A Codex that starts meanwhile waits on
+// the coordination lock briefly; it is never refused its thread. Without a
+// coordination file (a Codex from before it) the state is unknown. Nothing
+// is written.
 func codexWriter(lock string) int {
-	coord, err := fsprobe.Open(filepath.Join(filepath.Dir(lock), ".coordination.lock"))
+	return codexWriters(filepath.Dir(lock), []string{lock})[lock]
+}
+
+// codexWriters probes every lock file in locks under a single acquisition of
+// dir/.coordination.lock.
+func codexWriters(dir string, locks []string) map[string]int {
+	return codexWritersWithRetry(dir, locks, nil)
+}
+
+func defaultCodexLockRetry(attempt int) bool {
+	if attempt >= 4 {
+		return false
+	}
+	time.Sleep(2 * time.Millisecond)
+	return true
+}
+
+func codexWritersWithRetry(dir string, locks []string, retry func(int) bool) map[string]int {
+	out := make(map[string]int, len(locks))
+	for _, lock := range locks {
+		out[lock] = codexUnknown
+	}
+	if len(locks) == 0 {
+		return out
+	}
+	if retry == nil {
+		retry = defaultCodexLockRetry
+	}
+	coord, err := fsprobe.Open(filepath.Join(dir, ".coordination.lock"))
 	if err != nil {
-		return codexUnknown
+		return out
 	}
 	defer coord.Close()
-	if unix.Flock(int(coord.Fd()), unix.LOCK_EX|unix.LOCK_NB) != nil {
-		return codexUnknown
+	for attempt := 0; ; attempt++ {
+		err := unix.Flock(int(coord.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, unix.EWOULDBLOCK) || !retry(attempt) {
+			return out
+		}
 	}
 	defer unix.Flock(int(coord.Fd()), unix.LOCK_UN)
+	for _, lock := range locks {
+		out[lock] = probeCodexLock(lock)
+	}
+	return out
+}
+
+func probeCodexLock(lock string) int {
 	f, err := fsprobe.Open(lock)
 	if errors.Is(err, os.ErrNotExist) {
 		return codexReleased // removed by its writer's cleanup meanwhile

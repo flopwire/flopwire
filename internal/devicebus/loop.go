@@ -25,34 +25,91 @@ type presenceCache struct {
 	all []Session
 }
 
+type presenceCall struct {
+	gen  uint64
+	done chan struct{}
+	all  []Session
+	err  error
+}
+
 const presenceFresh = time.Second
 
+func (b *Bus) invalidatePresenceLocked() {
+	b.presence = presenceCache{}
+	b.presenceGen++
+}
+
 // sessions is the device's live sessions, at most presenceFresh old.
+// Concurrent callers share one in-flight Presence probe so harness registries
+// (e.g. Codex .coordination.lock) do not self-contend across goroutines.
 func (b *Bus) sessions(ctx context.Context) ([]Session, error) {
 	b.mu.Lock()
-	fn := b.cfg.Presence
-	if c := b.presence; !c.at.IsZero() && b.cfg.Now().Sub(c.at) < presenceFresh {
+	for {
+		if c := b.presence; !c.at.IsZero() && b.cfg.Now().Sub(c.at) < presenceFresh {
+			b.mu.Unlock()
+			return c.all, nil
+		}
+		fn := b.cfg.Presence
+		if fn == nil {
+			b.mu.Unlock()
+			return nil, nil
+		}
+		if call := b.presenceInflight; call != nil {
+			b.mu.Unlock()
+			select {
+			case <-call.done:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			b.mu.Lock()
+			if call.err == nil && call.gen == b.presenceGen {
+				b.mu.Unlock()
+				return call.all, nil
+			}
+			if call.err != nil && !errors.Is(call.err, context.Canceled) && !errors.Is(call.err, context.DeadlineExceeded) {
+				b.mu.Unlock()
+				return nil, call.err
+			}
+			continue
+		}
+		gen := b.presenceGen
+		call := &presenceCall{gen: gen, done: make(chan struct{})}
+		b.presenceInflight = call
+		wake, wakeSupported := b.cfg.Wake, b.cfg.WakeSupported
 		b.mu.Unlock()
-		return c.all, nil
+
+		var all []Session
+		var err error
+		completed := false
+		defer func() {
+			if !completed {
+				b.mu.Lock()
+				call.err = errors.New("devicebus: presence aborted")
+				b.presenceInflight = nil
+				close(call.done)
+				b.mu.Unlock()
+			}
+		}()
+		all, err = fn(ctx)
+		if err == nil {
+			for i := range all {
+				all[i].WakeSupported = wake != nil && wakeSupported != nil && wakeSupported(all[i])
+			}
+			if noteErr := b.st.noteLive(ctx, all, b.cfg.Now()); noteErr != nil && ctx.Err() == nil {
+				b.log.Warn("devicebus: presence", "err", noteErr)
+			}
+		}
+		b.mu.Lock()
+		call.all, call.err = all, err
+		if err == nil && b.presenceGen == gen {
+			b.presence = presenceCache{at: b.cfg.Now(), all: all}
+		}
+		b.presenceInflight = nil
+		close(call.done)
+		completed = true
+		b.mu.Unlock()
+		return all, err
 	}
-	b.mu.Unlock()
-	if fn == nil {
-		return nil, nil
-	}
-	all, err := fn(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for i := range all {
-		all[i].WakeSupported = b.cfg.Wake != nil && b.cfg.WakeSupported != nil && b.cfg.WakeSupported(all[i])
-	}
-	b.mu.Lock()
-	b.presence = presenceCache{at: b.cfg.Now(), all: all}
-	b.mu.Unlock()
-	if err := b.st.noteLive(ctx, all, b.cfg.Now()); err != nil && ctx.Err() == nil {
-		b.log.Warn("devicebus: presence", "err", err)
-	}
-	return all, nil
 }
 
 // serverPresence is what a poll reports: the live sessions the path rules

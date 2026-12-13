@@ -41,7 +41,7 @@ func (lb *localBus) advance(d time.Duration) {
 	defer lb.mu.Unlock()
 	lb.now = lb.now.Add(d)
 	lb.Bus.mu.Lock()
-	lb.Bus.presence = presenceCache{} // the cache follows the clock
+	lb.Bus.invalidatePresenceLocked() // the cache follows the clock
 	lb.Bus.mu.Unlock()
 }
 
