@@ -39,22 +39,30 @@ func (b *Bus) runWakes(ctx context.Context) {
 	}
 }
 
+const codexBusyWakeCap = 15 * time.Minute
+
 func (b *Bus) wakePending(ctx context.Context) error {
 	all, err := b.sessions(ctx)
 	if err != nil {
 		return err
 	}
-	rows, err := b.st.db.QueryContext(ctx, `SELECT envelope FROM devbus_messages m
+	now := b.cfg.Now()
+	rows, err := b.st.db.QueryContext(ctx, `SELECT created_at, envelope FROM devbus_messages m
  WHERE state='queued' AND expires_at>? AND json_extract(envelope,'$.wake_requested')=1
  AND NOT EXISTS (SELECT 1 FROM devbus_wakes w WHERE w.message_id=m.id)
- ORDER BY seq LIMIT 50`, ms(b.cfg.Now()))
+ ORDER BY seq LIMIT 50`, ms(now))
 	if err != nil {
 		return err
 	}
-	var pending []busproto.Envelope
+	type pendingWake struct {
+		createdAt time.Time
+		env       busproto.Envelope
+	}
+	var pending []pendingWake
 	for rows.Next() {
+		var createdMS int64
 		var raw string
-		if err := rows.Scan(&raw); err != nil {
+		if err := rows.Scan(&createdMS, &raw); err != nil {
 			rows.Close()
 			return err
 		}
@@ -63,7 +71,7 @@ func (b *Bus) wakePending(ctx context.Context) error {
 			rows.Close()
 			return err
 		}
-		pending = append(pending, e)
+		pending = append(pending, pendingWake{createdAt: time.UnixMilli(createdMS), env: e})
 	}
 	err = rows.Err()
 	rows.Close()
@@ -71,9 +79,13 @@ func (b *Bus) wakePending(ctx context.Context) error {
 		return err
 	}
 	// A single prompt drains all queued messages through the normal hook.
-	batches := map[Ref][]busproto.Envelope{}
-	for _, e := range pending {
-		batches[Ref{Agent: e.ToAgent, Session: e.ToSession}] = append(batches[Ref{Agent: e.ToAgent, Session: e.ToSession}], e)
+	batches := map[Ref][]pendingWake{}
+	for _, p := range pending {
+		if p.env.Sender != busproto.SenderOwn || p.env.Addressed != "session" {
+			continue
+		}
+		ref := Ref{Agent: p.env.ToAgent, Session: p.env.ToSession}
+		batches[ref] = append(batches[ref], p)
 	}
 	for ref, batch := range batches {
 		var recipient *Session
@@ -86,16 +98,31 @@ func (b *Bus) wakePending(ctx context.Context) error {
 		if recipient == nil || !recipient.WakeSupported || recipient.Cloud {
 			continue
 		}
+		// Codex queues native input behind an active turn; wait for idle up to
+		// codexBusyWakeCap so mid-turn hooks can deliver without starting a
+		// redundant follow-up turn, while still waking if turn completion was missed.
+		if recipient.Agent == "codex" && recipient.Busy {
+			oldest := batch[0].createdAt
+			for _, p := range batch[1:] {
+				if p.createdAt.Before(oldest) {
+					oldest = p.createdAt
+				}
+			}
+			if now.Sub(oldest) < codexBusyWakeCap {
+				continue
+			}
+		}
 		var claimed []string
 		err := inTx(ctx, b.st.db, func(tx *sql.Tx) error {
-			for _, e := range batch {
+			for _, p := range batch {
+				e := p.env
 				// Only our user's session-addressed messages can request a wake.
 				if e.Sender != busproto.SenderOwn || e.Addressed != "session" {
 					continue
 				}
 				res, err := tx.ExecContext(ctx, `INSERT INTO devbus_wakes(message_id,attempted_at)
  SELECT id,? FROM devbus_messages WHERE id=? AND state='queued' AND expires_at>?
- ON CONFLICT(message_id) DO NOTHING`, ms(b.cfg.Now()), e.ID, ms(b.cfg.Now()))
+ ON CONFLICT(message_id) DO NOTHING`, ms(now), e.ID, ms(now))
 				if err != nil {
 					return err
 				}

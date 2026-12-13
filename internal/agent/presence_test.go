@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -1097,5 +1098,223 @@ func TestClaudeExpiredRunningHookFallsBackToRegistry(t *testing.T) {
 	at = at.Add(hookBusyCap + time.Second)
 	if f.a.claudeTurnBusy("parent", false) || !f.a.claudeTurnBusy("parent", true) {
 		t.Fatal("expired running hook did not fall back")
+	}
+}
+
+func TestCodexTurnStateBeyondTailAndOversizedLine(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rollout.jsonl")
+	noiseLine := `{"timestamp":"2026-12-10T00:00:00.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":"` + strings.Repeat("x", 900) + `"}}` + "\n"
+	writeNoise := func(totalBytes int) {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		for written := 0; written < totalBytes; written += len(noiseLine) {
+			if _, err := f.WriteString(noiseLine); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// 1. task_started followed by ~300 KiB of ordinary lines (past the 256 KiB tail).
+	meta := `{"timestamp":"2026-12-10T00:00:00.000Z","type":"session_meta","payload":{"id":"codex-tail","cwd":"/tmp"}}` + "\n"
+	started := `{"timestamp":"2026-12-10T00:01:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}` + "\n"
+	writeFile(t, path, meta+started)
+	writeNoise(300 << 10)
+
+	if busy, _ := codexTurnState(path); !busy {
+		t.Fatal("cold codexTurnState missed task_started beyond 256 KiB tail")
+	}
+	var rs rolloutState
+	if !rs.busy(path, map[string]bool{path: true}) {
+		t.Fatal("rolloutState.busy missed task_started on cold read")
+	}
+	// Incremental append without a new task event keeps busy=true.
+	writeNoise(64 << 10)
+	if !rs.busy(path, map[string]bool{path: true}) {
+		t.Fatal("rolloutState.busy lost busy state on incremental append")
+	}
+
+	// 2. Single ~1.1 MiB non-event line (past 1 MiB maxLine) after task_started.
+	oversized := `{"timestamp":"2026-12-10T00:02:00.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":"` + strings.Repeat("y", (1<<20)+(128<<10)) + `"}}` + "\n"
+	appendFile(t, path, oversized)
+	if busy, _ := codexTurnState(path); !busy {
+		t.Fatal("codexTurnState missed task_started before oversized >1 MiB line")
+	}
+	if !rs.busy(path, map[string]bool{path: true}) {
+		t.Fatal("rolloutState.busy failed after oversized >1 MiB line")
+	}
+
+	// 3. task_complete followed by ~300 KiB of non-event lines preserves idleSince.
+	doneAt := time.Date(2026, 12, 10, 0, 5, 0, 123000000, time.UTC)
+	appendFile(t, path, fmt.Sprintf(`{"timestamp":%q,"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1"}}`+"\n", doneAt.Format(time.RFC3339Nano)))
+	writeNoise(300 << 10)
+	if busy, idle := codexTurnState(path); busy || !idle.Equal(doneAt) {
+		t.Fatalf("cold codexTurnState after task_complete+300KiB = (%v, %v), want (false, %v)", busy, idle, doneAt)
+	}
+	if rs.busy(path, map[string]bool{path: true}) {
+		t.Fatal("rolloutState.busy stayed true after task_complete")
+	}
+	rs.mu.Lock()
+	gotIdle := rs.m[path].idleSince
+	rs.mu.Unlock()
+	if !gotIdle.Equal(doneAt) {
+		t.Fatalf("rolloutState idleSince = %v, want %v", gotIdle, doneAt)
+	}
+	// Incremental append after task_complete keeps busy=false and idleSince.
+	writeNoise(16 << 10)
+	if rs.busy(path, map[string]bool{path: true}) {
+		t.Fatal("rolloutState.busy flipped true on trailing non-event append")
+	}
+	rs.mu.Lock()
+	gotIdle = rs.m[path].idleSince
+	rs.mu.Unlock()
+	if !gotIdle.Equal(doneAt) {
+		t.Fatalf("rolloutState idleSince changed on append = %v, want %v", gotIdle, doneAt)
+	}
+
+	// 4. Partial (non-newline-terminated) line followed by completion of task_started / task_complete.
+	start2 := `{"timestamp":"2026-12-10T00:06:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t2"}}`
+	half := len(start2) / 2
+	appendFile(t, path, start2[:half])
+	if rs.busy(path, map[string]bool{path: true}) {
+		t.Fatal("partial task_started line triggered busy before newline")
+	}
+	appendFile(t, path, start2[half:]+"\n")
+	if !rs.busy(path, map[string]bool{path: true}) {
+		t.Fatal("completed task_started line after partial write missed")
+	}
+	done2 := time.Date(2026, 12, 10, 0, 6, 30, 0, time.UTC)
+	end2 := fmt.Sprintf(`{"timestamp":%q,"type":"event_msg","payload":{"type":"task_complete","turn_id":"t2"}}`, done2.Format(time.RFC3339Nano))
+	appendFile(t, path, end2[:len(end2)/2])
+	if !rs.busy(path, map[string]bool{path: true}) {
+		t.Fatal("partial task_complete line ended busy before newline")
+	}
+	appendFile(t, path, end2[len(end2)/2:]+"\n")
+	if rs.busy(path, map[string]bool{path: true}) {
+		t.Fatal("completed task_complete line after partial write missed")
+	}
+
+	// 5. File truncation/rewrite resets cached state.
+	rewriteDone := time.Date(2026, 12, 10, 0, 7, 0, 0, time.UTC)
+	writeFile(t, path, meta+fmt.Sprintf(`{"timestamp":%q,"type":"event_msg","payload":{"type":"task_complete","turn_id":"t0"}}`+"\n", rewriteDone.Format(time.RFC3339Nano)))
+	if rs.busy(path, map[string]bool{path: true}) {
+		t.Fatal("truncated/rewritten rollout kept stale busy=true")
+	}
+	rs.mu.Lock()
+	gotIdle = rs.m[path].idleSince
+	rs.mu.Unlock()
+	if !gotIdle.Equal(rewriteDone) {
+		t.Fatalf("truncated/rewritten rollout idleSince = %v, want %v", gotIdle, rewriteDone)
+	}
+
+	// 6. Rewriting to a larger size without '\n' at the old offset falls back to full scan.
+	appendFile(t, path, started)
+	if !rs.busy(path, map[string]bool{path: true}) {
+		t.Fatal("rolloutState.busy missed appended task_started")
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Single long line larger than previous file size so old offset-1 is 'z', not '\n'.
+	largerNoEvents := `{"timestamp":"2026-12-10T00:08:00.000Z","type":"response_item","payload":{"content":"` + strings.Repeat("z", int(fi.Size())+200) + `"}}` + "\n"
+	writeFile(t, path, largerNoEvents)
+	if rs.busy(path, map[string]bool{path: true}) {
+		t.Fatal("larger rewritten rollout kept stale busy=true")
+	}
+}
+
+func TestCodexWritersConcurrentProbesDoNotFlap(t *testing.T) {
+	f := newFixture(t, "-")
+	writers := filepath.Join(f.home, ".codex", "thread-writer-locks")
+	writeFile(t, filepath.Join(writers, ".coordination.lock"), "")
+
+	const nLocks = 20
+	var lockPaths []string
+	var openFDs []*os.File
+	t.Cleanup(func() {
+		for _, lf := range openFDs {
+			_ = unix.Flock(int(lf.Fd()), unix.LOCK_UN)
+			_ = lf.Close()
+		}
+	})
+	for i := range nLocks {
+		lp := filepath.Join(writers, fmt.Sprintf("019a0000-0000-7000-8000-%012d.lock", i))
+		lf, err := os.OpenFile(lp, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Flock(int(lf.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+			lf.Close()
+			t.Fatal(err)
+		}
+		openFDs = append(openFDs, lf)
+		lockPaths = append(lockPaths, lp)
+	}
+
+	// Isolate codexLockMu: disable retries so passing proves the mutex serializes probes.
+	f.a.codexLockRetry = func(int) bool { return false }
+	const workers = 4
+	const iters = 10
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*iters)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range iters {
+				h := f.a.registries(ctx)
+				if len(h.reg.Unknown) != 0 {
+					errCh <- fmt.Errorf("got %d Unknown locks, want 0", len(h.reg.Unknown))
+					return
+				}
+				held := 0
+				for ref := range h.reg.Held {
+					if ref.Agent == string(transcript.AgentCodex) {
+						held++
+					}
+				}
+				if held != nLocks {
+					errCh <- fmt.Errorf("held codex locks = %d, want %d", held, nLocks)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	// Deterministic external .coordination.lock contention: release on first EWOULDBLOCK.
+	cfd, err := os.Open(filepath.Join(writers, ".coordination.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Flock(int(cfd.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		cfd.Close()
+		t.Fatal(err)
+	}
+	retried := false
+	states := codexWritersWithRetry(writers, lockPaths, func(attempt int) bool {
+		if attempt == 0 {
+			retried = true
+			_ = unix.Flock(int(cfd.Fd()), unix.LOCK_UN)
+			_ = cfd.Close()
+			return true
+		}
+		return false
+	})
+	if !retried {
+		t.Fatal("expected EWOULDBLOCK retry on held .coordination.lock")
+	}
+	for _, lp := range lockPaths {
+		if states[lp] != codexHeld {
+			t.Fatalf("after contention retry, state[%s] = %d, want codexHeld (%d)", filepath.Base(lp), states[lp], codexHeld)
+		}
 	}
 }

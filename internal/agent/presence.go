@@ -151,13 +151,28 @@ func (a *Agent) registries(ctx context.Context) harnessLive {
 	writers := filepath.Join(a.cfg.CodexHome, "thread-writer-locks")
 	h.reg.Read[codex] = dirRead(writers)
 	locks, _ := fsprobe.Glob(filepath.Join(writers, "*.lock"))
+	var threadLocks []string
 	for _, f := range locks {
 		id := strings.TrimSuffix(filepath.Base(f), ".lock")
 		if id == "" || strings.HasPrefix(id, ".") {
 			continue // .coordination.lock
 		}
+		threadLocks = append(threadLocks, f)
+	}
+	var lockStates map[string]int
+	if a.codexWriter == nil && len(threadLocks) > 0 {
+		a.codexLockMu.Lock()
+		lockStates = codexWritersWithRetry(writers, threadLocks, a.codexLockRetry)
+		a.codexLockMu.Unlock()
+	}
+	for _, f := range threadLocks {
+		id := strings.TrimSuffix(filepath.Base(f), ".lock")
 		ref := devicebus.Ref{Agent: codex, Session: id}
-		switch a.codexWriter(f) {
+		state := lockStates[f]
+		if a.codexWriter != nil {
+			state = a.codexWriter(f)
+		}
+		switch state {
 		case codexHeld:
 			add(id, time.Time{})
 			h.reg.Held[ref] = devicebus.Holder{ID: "lock"}
@@ -406,7 +421,7 @@ func (a *Agent) sameProcess(pid int, procStart string) (matches, known bool) {
 	return false, known
 }
 
-// rolloutState caches codexBusy by the file's size and change time:
+// rolloutState caches codexTurnState by the file's size and change time:
 // presence is checked every two seconds and most rollouts did not move.
 type rolloutState struct {
 	mu sync.Mutex
@@ -416,19 +431,27 @@ type rolloutState struct {
 type rolloutBusy struct {
 	size      int64
 	mod       time.Time
+	offset    int64 // byte offset immediately after the last '\n' scanned
 	busy      bool
 	idleSince time.Time
 }
 
-// busy is codexBusy for path, read again only when the file changed. keep
-// names the paths still live; the rest are forgotten.
+// busy reports whether path is mid-turn, read again only when the file changed.
+// keep names the paths still live; the rest are forgotten.
 func (r *rolloutState) busy(path string, keep map[string]bool) bool {
+	b, _ := r.state(path, keep)
+	return b
+}
+
+// state returns codexTurnState for path, reading only newly appended bytes
+// when the rollout grew since the previous check.
+func (r *rolloutState) state(path string, keep map[string]bool) (bool, time.Time) {
 	fi, err := fsprobe.Stat(path)
 	if err != nil {
 		r.mu.Lock()
 		delete(r.m, path)
 		r.mu.Unlock()
-		return false
+		return false, time.Time{}
 	}
 	r.mu.Lock()
 	for p := range r.m {
@@ -439,65 +462,183 @@ func (r *rolloutState) busy(path string, keep map[string]bool) bool {
 	c, ok := r.m[path]
 	r.mu.Unlock()
 	if ok && c.size == fi.Size() && c.mod.Equal(fi.ModTime()) {
-		return c.busy
+		return c.busy, c.idleSince
 	}
-	b, idle := codexTurnState(path)
+	var b bool
+	var idle time.Time
+	var found, fullScan, readOK bool
+	var completeEnd int64
+	if ok && fi.Size() > c.size {
+		b, idle, found, fullScan, completeEnd, readOK = codexTurnStateRange(path, c.offset)
+		if !readOK {
+			return c.busy, c.idleSince
+		}
+		if !found && !fullScan {
+			b, idle = c.busy, c.idleSince
+		}
+	} else {
+		b, idle, _, _, completeEnd, readOK = codexTurnStateRange(path, 0)
+		if !readOK {
+			return false, time.Time{}
+		}
+	}
 	r.mu.Lock()
 	if r.m == nil {
 		r.m = map[string]rolloutBusy{}
 	}
-	r.m[path] = rolloutBusy{size: fi.Size(), mod: fi.ModTime(), busy: b, idleSince: idle}
+	r.m[path] = rolloutBusy{size: fi.Size(), mod: fi.ModTime(), offset: completeEnd, busy: b, idleSince: idle}
 	r.mu.Unlock()
-	return b
+	return b, idle
 }
 
-// codexBusy reads the end of a rollout for its last task event: a turn is
-// running after task_started until task_complete or turn_aborted.
-func codexBusy(path string) bool {
-	busy, _ := codexTurnState(path)
-	return busy
-}
-
+// codexTurnState scans backward from EOF for a rollout's last task event: a
+// turn is running after task_started until task_complete or turn_aborted.
 func codexTurnState(path string) (bool, time.Time) {
-	const tail = 256 << 10
+	b, idle, _, _, _, _ := codexTurnStateRange(path, 0)
+	return b, idle
+}
+
+func parseCodexTaskEvent(line []byte) (busy bool, idle time.Time, ok bool) {
+	if !bytes.Contains(line, []byte(`"event_msg"`)) {
+		return false, time.Time{}, false
+	}
+	var rec struct {
+		Timestamp time.Time `json:"timestamp"`
+		Type      string    `json:"type"`
+		Payload   struct {
+			Type string `json:"type"`
+		} `json:"payload"`
+	}
+	if json.Unmarshal(line, &rec) != nil || rec.Type != "event_msg" {
+		return false, time.Time{}, false
+	}
+	switch rec.Payload.Type {
+	case "task_started":
+		return true, time.Time{}, true
+	case "task_complete", "turn_aborted":
+		return false, rec.Timestamp, true
+	}
+	return false, time.Time{}, false
+}
+
+// codexTurnStateRange walks backward from EOF to minOff in 256 KiB chunks,
+// stopping at the rightmost complete task event.
+func codexTurnStateRange(path string, minOff int64) (busy bool, idle time.Time, found, fullScan bool, completeEnd int64, ok bool) {
+	const (
+		chunkSize = 256 << 10
+		maxLine   = 1 << 20
+	)
 	f, err := fsprobe.Open(path)
 	if err != nil {
-		return false, time.Time{}
+		return false, time.Time{}, false, minOff == 0, minOff, false
 	}
 	defer f.Close()
 	fi, err := f.Stat()
 	if err != nil {
-		return false, time.Time{}
+		return false, time.Time{}, false, minOff == 0, minOff, false
 	}
-	off := max(fi.Size()-tail, 0)
-	buf := make([]byte, fi.Size()-off)
-	if _, err := f.ReadAt(buf, off); err != nil && err != io.EOF {
-		return false, time.Time{}
-	}
-	lines := bytes.Split(buf, []byte{'\n'})
-	for i := len(lines) - 1; i >= 0; i-- {
-		l := lines[i]
-		if !bytes.Contains(l, []byte(`"event_msg"`)) {
-			continue
-		}
-		var rec struct {
-			Timestamp time.Time `json:"timestamp"`
-			Type      string    `json:"type"`
-			Payload   struct {
-				Type string `json:"type"`
-			} `json:"payload"`
-		}
-		if json.Unmarshal(l, &rec) != nil || rec.Type != "event_msg" {
-			continue
-		}
-		switch rec.Payload.Type {
-		case "task_started":
-			return true, time.Time{}
-		case "task_complete", "turn_aborted":
-			return false, rec.Timestamp
+	size := fi.Size()
+	if minOff > 0 {
+		if minOff > size {
+			minOff = 0
+		} else {
+			var prev [1]byte
+			if _, err := f.ReadAt(prev[:], minOff-1); err != nil || prev[0] != '\n' {
+				minOff = 0
+			}
 		}
 	}
-	return false, time.Time{}
+	fullScan = minOff == 0
+	if size <= minOff {
+		return false, time.Time{}, false, fullScan, minOff, true
+	}
+
+	buf := make([]byte, chunkSize)
+	var carry []byte
+	oversized := false
+	sawNewline := false
+	completeEnd = minOff
+
+	prependCarry := func(seg []byte) {
+		if oversized || len(seg) == 0 {
+			return
+		}
+		if len(seg)+len(carry) > maxLine {
+			oversized = true
+			carry = carry[:0]
+			return
+		}
+		combined := make([]byte, len(seg)+len(carry))
+		copy(combined, seg)
+		copy(combined[len(seg):], carry)
+		carry = combined
+	}
+
+	for pos := size; pos > minOff; {
+		start := max(pos-chunkSize, minOff)
+		n := int(pos - start)
+		if _, err := f.ReadAt(buf[:n], start); err != nil && err != io.EOF {
+			return false, time.Time{}, false, fullScan, minOff, false
+		}
+		work := buf[:n]
+		if !sawNewline {
+			nl := bytes.LastIndexByte(work, '\n')
+			if nl < 0 {
+				pos = start
+				continue
+			}
+			completeEnd = start + int64(nl) + 1
+			sawNewline = true
+			work = work[:nl]
+		}
+		end := len(work)
+		for end > 0 {
+			nl := bytes.LastIndexByte(work[:end], '\n')
+			if nl < 0 {
+				break
+			}
+			seg := work[nl+1 : end]
+			if !oversized {
+				var line []byte
+				if len(carry) == 0 {
+					line = seg
+				} else if len(seg)+len(carry) <= maxLine {
+					line = make([]byte, len(seg)+len(carry))
+					copy(line, seg)
+					copy(line[len(seg):], carry)
+				}
+				if len(line) > 0 {
+					if b, t, isTask := parseCodexTaskEvent(line); isTask {
+						return b, t, true, fullScan, completeEnd, true
+					}
+				}
+			}
+			carry = carry[:0]
+			oversized = false
+			end = nl
+		}
+		if start == minOff {
+			if !oversized {
+				var line []byte
+				if len(carry) == 0 {
+					line = work[:end]
+				} else if end+len(carry) <= maxLine {
+					line = make([]byte, end+len(carry))
+					copy(line, work[:end])
+					copy(line[end:], carry)
+				}
+				if len(line) > 0 {
+					if b, t, isTask := parseCodexTaskEvent(line); isTask {
+						return b, t, true, fullScan, completeEnd, true
+					}
+				}
+			}
+			break
+		}
+		prependCarry(work[:end])
+		pos = start
+	}
+	return false, time.Time{}, false, fullScan, completeEnd, true
 }
 
 // presenceSQL is every top-level session written since $1 (unix ms).
@@ -619,12 +760,15 @@ func (a *Agent) BusPresence(ctx context.Context) ([]devicebus.Session, error) {
 	}
 	for i, s := range out {
 		key := placeKey{transcript.Agent(s.Agent), s.SessionID}
+		var codexIdle time.Time
+		var hasCodexPath bool
 		switch key.agent {
 		case transcript.AgentClaude:
 			out[i].Busy = a.claudeTurnBusy(s.SessionID, reg.busy[s.SessionID])
 		case transcript.AgentCodex:
 			if t := paths[key]; t != nil {
-				out[i].Busy = a.rollouts.busy(t.path, rollouts)
+				out[i].Busy, codexIdle = a.rollouts.state(t.path, rollouts)
+				hasCodexPath = true
 			}
 		case transcript.AgentDevin:
 			out[i].Busy = a.devinTurnBusy(ctx, s.SessionID)
@@ -633,12 +777,8 @@ func (a *Agent) BusPresence(ctx context.Context) ([]devicebus.Session, error) {
 		}
 		if !out[i].Busy {
 			out[i].IdleSince = a.hookIdleSince(key)
-			if key.agent == transcript.AgentCodex {
-				if t := paths[key]; t != nil {
-					a.rollouts.mu.Lock()
-					out[i].IdleSince = a.rollouts.m[t.path].idleSince
-					a.rollouts.mu.Unlock()
-				}
+			if key.agent == transcript.AgentCodex && hasCodexPath {
+				out[i].IdleSince = codexIdle
 			}
 			if out[i].IdleSince.After(now) {
 				out[i].IdleSince = time.Time{}

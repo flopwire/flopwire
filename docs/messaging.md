@@ -65,11 +65,14 @@ Set `--wake` (CLI) or `wake=true` (MCP) only when starting work is intended:
 flopwire send SESSION --wake --intent request -- "Please check the failed build."
 ```
 
-Wake can start a new turn and consume usage. Codex queues native input even
-if the target is busy, so it may run another turn after the current turn.
-There is no token or spending cap per wake. Prefer ordinary sends for
-progress updates, acknowledgments, and anything that can wait. Wake is a
-choice on each send; replies do not inherit it.
+Wake can start a new turn and consume usage. Flopwire defers `codex queue` while
+a Codex session is busy (up to 15 minutes) so mid-turn hooks can deliver the
+message first, wakes it once idle if still queued, wakes after the cap if the
+turn never records completion, and skips the wake if the message expires first (a
+send racing the start of a turn can still queue a follow-up turn). There is no
+token or spending cap per wake. Prefer ordinary sends for progress updates,
+acknowledgments, and anything that can wait. Wake is a choice on each send;
+replies do not inherit it.
 
 Wake supports your own live Claude Code inbox sockets, local Codex sessions
 using the existing Codex daemon and `codex queue`, and idle

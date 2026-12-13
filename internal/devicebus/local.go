@@ -539,7 +539,7 @@ func (b *Bus) requestPlacement(ctx context.Context, session string) <-chan struc
 		}
 		b.mu.Lock()
 		delete(b.placing, session)
-		b.presence = presenceCache{}
+		b.invalidatePresenceLocked()
 		close(finished)
 		b.mu.Unlock()
 	}()
@@ -634,7 +634,7 @@ const refusedAfterReportFor = time.Minute
 func (b *Bus) mayAwaitReport(ctx context.Context, session, agent string) bool {
 	b.mu.Lock()
 	until, refused := b.refusedAfterReport[agent+":"+session]
-	b.presence = presenceCache{}
+	b.invalidatePresenceLocked()
 	b.mu.Unlock()
 	if refused && b.cfg.Now().Before(until) {
 		return false
@@ -665,7 +665,7 @@ func (b *Bus) awaitReported(ctx context.Context, session, agent string, deadline
 		if !asked {
 			asked = true
 			b.mu.Lock()
-			b.presence = presenceCache{}
+			b.invalidatePresenceLocked()
 			b.mu.Unlock()
 			b.repollNow()
 		}

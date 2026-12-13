@@ -247,14 +247,16 @@ type Bus struct {
 	st  *store
 	log *slog.Logger
 
-	mu             sync.Mutex
-	status         Status
-	held           []busproto.HeldSender
-	placing        map[string]chan struct{} // completion of an in-flight placement by session ID
-	checkPlacement func(context.Context, Session) (withheld, unplaced bool)
-	presence       presenceCache
-	recheck        chan struct{} // Recheck: re-read the saved credential now
-	repoll         chan struct{} // Nudge: poll now with a fresh presence
+	mu               sync.Mutex
+	status           Status
+	held             []busproto.HeldSender
+	placing          map[string]chan struct{} // completion of an in-flight placement by session ID
+	checkPlacement   func(context.Context, Session) (withheld, unplaced bool)
+	presence         presenceCache
+	presenceInflight *presenceCall
+	presenceGen      uint64
+	recheck          chan struct{} // Recheck: re-read the saved credential now
+	repoll           chan struct{} // Nudge: poll now with a fresh presence
 	// polled is closed when a poll starts, then replaced; reported is
 	// the presence that poll carries (awaitReported).
 	polled   chan struct{}
