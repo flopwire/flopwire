@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.3](https://github.com/flopwire/flopwire/compare/v0.6.2...v0.6.3) (2026-12-13)
+
+
+### Bug Fixes
+
+* stabilize Codex presence probing and defer busy wakes ([#489](https://github.com/flopwire/flopwire/issues/489)) ([4cba73d](https://github.com/flopwire/flopwire/commit/4cba73d2a4a6ae1111e6c5b2c744e5ae37e81aec))
+
 ## [0.6.2](https://github.com/flopwire/flopwire/compare/v0.6.1...v0.6.2) (2026-12-04)
 
 
