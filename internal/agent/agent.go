@@ -273,6 +273,8 @@ type Agent struct {
 	initializedAt time.Time // distinguishes later-created files from cold directory peers
 
 	captureScopeMu        sync.RWMutex // orders app registration against in-flight native evidence
+	// Lock order: coworkMu -> captureScopeMu -> t.mu -> agyCatalogMu -> polMu -> placeWriteMu -> mu.
+	agyCatalogMu          sync.RWMutex // guards Antigravity catalog refreshes against readers and capture checks
 	placeWriteMu          sync.Mutex   // orders placement memory and durable writes together
 	cfg                   Config
 	coworkMu              sync.Mutex
@@ -361,6 +363,7 @@ type Agent struct {
 	busTitles           map[busTitleKey]string // busTitle's answers; guarded by mu
 	pidAlive            func(pid int) bool
 	antigravityPresence local.AntigravityPresence
+	antigravityHolders  func(context.Context, string) (map[string]int, bool)
 	procStart           func(pid int) (time.Time, bool)
 	procName            func(pid int) string
 	// openFiles lists the files a process has open; nil when unknown,

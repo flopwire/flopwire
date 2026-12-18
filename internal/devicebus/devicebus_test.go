@@ -1165,6 +1165,96 @@ func TestPendingRefRechecksEntireSend(t *testing.T) {
 	}
 }
 
+func TestPendingRefRetriesWhenCatalogEpochAdvances(t *testing.T) {
+	srv := newFakeServer()
+	p := &presenceSrc{}
+	sender := sess("sender", "claude", "/src/api", true)
+	p.set(sender)
+	b := openBus(t, filepath.Join(t.TempDir(), "bus.db"), testConfig(srv, nil), p)
+	var placements atomic.Int32
+	b.SetPlace(func(_ context.Context, session string) error {
+		if session != "full-target" {
+			t.Errorf("placing %q", session)
+		}
+		placements.Add(1)
+		return nil
+	})
+	b.SetWithheld(func(_ context.Context, ref string) (string, error) {
+		if ref == "full-tar/1" {
+			n := placements.Load()
+			if n < 2 {
+				return "", &PlacementPending{
+					Session: "full-target",
+					Epoch:   uint64(n + 1),
+					Confirm: func(context.Context) bool { return true },
+				}
+			}
+		}
+		return "", nil
+	}, nil)
+	if _, err := b.Send(ctx, busproto.SendRequest{FromSession: sender.SessionID, To: "receiver", Refs: []string{"full-tar/1"}, Body: "retry after epoch advance"}); err != nil {
+		t.Fatalf("expected send to succeed when catalog epoch advances: %v", err)
+	}
+	if placements.Load() != 2 || srv.sendCount() != 1 {
+		t.Fatalf("placements=%d, sends=%d, want 2 and 1", placements.Load(), srv.sendCount())
+	}
+
+	// An unchanged nonzero epoch must stop after one placement attempt.
+	placements.Store(0)
+	b.SetWithheld(func(_ context.Context, ref string) (string, error) {
+		if ref == "full-tar/1" {
+			return "", &PlacementPending{
+				Session: "full-target",
+				Epoch:   7,
+				Confirm: func(context.Context) bool { return true },
+			}
+		}
+		return "", nil
+	}, nil)
+	_, err := b.Send(ctx, busproto.SendRequest{FromSession: sender.SessionID, To: "receiver", Refs: []string{"full-tar/1"}, Body: "unchanged epoch"})
+	if code(err) != busproto.CodePlacementPending || placements.Load() != 1 || srv.sendCount() != 1 {
+		t.Fatalf("unchanged epoch: err=%v, placements=%d, sends=%d", err, placements.Load(), srv.sendCount())
+	}
+}
+
+func TestPendingRefRequiresAllPriorConfirms(t *testing.T) {
+	srv := newFakeServer()
+	p := &presenceSrc{}
+	sender := sess("sender", "claude", "/src/api", true)
+	p.set(sender)
+	b := openBus(t, filepath.Join(t.TempDir(), "bus.db"), testConfig(srv, nil), p)
+	var placements atomic.Int32
+	b.SetPlace(func(_ context.Context, _ string) error {
+		placements.Add(1)
+		return nil
+	})
+	b.SetWithheld(func(_ context.Context, ref string) (string, error) {
+		if ref != "ambig/1" {
+			return "", nil
+		}
+		switch placements.Load() {
+		case 0:
+			return "", &PlacementPending{
+				Session: "session-a",
+				Epoch:   1,
+				Confirm: func(context.Context) bool { return false },
+			}
+		case 1:
+			return "", &PlacementPending{
+				Session: "session-b",
+				Epoch:   2,
+				Confirm: func(context.Context) bool { return true },
+			}
+		default:
+			return "", nil
+		}
+	}, nil)
+	_, err := b.Send(ctx, busproto.SendRequest{FromSession: sender.SessionID, To: "receiver", Refs: []string{"ambig/1"}, Body: "must enforce prior confirm"})
+	if code(err) != busproto.CodePlacementPending || placements.Load() != 2 || srv.sendCount() != 0 {
+		t.Fatalf("err=%v, placements=%d, sends=%d, want placement_pending, 2, 0", err, placements.Load(), srv.sendCount())
+	}
+}
+
 func TestSendChecksPolicyForCachedSender(t *testing.T) {
 	srv := newFakeServer()
 	p := &presenceSrc{}

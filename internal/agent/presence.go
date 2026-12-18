@@ -57,6 +57,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -190,7 +191,11 @@ func (a *Agent) registries(ctx context.Context) harnessLive {
 	}
 	if a.cfg.AntigravityRoot != "" {
 		agy := string(transcript.AgentAntigravity)
-		holders, read := a.antigravityPresence.Holders(ctx, a.cfg.AntigravityRoot)
+		holdersFn := a.antigravityPresence.Holders
+		if a.antigravityHolders != nil {
+			holdersFn = a.antigravityHolders
+		}
+		holders, read := holdersFn(ctx, a.cfg.AntigravityRoot)
 		h.reg.Read[agy] = read
 		h.agyHolders = holders
 		if read {
@@ -711,10 +716,25 @@ func (a *Agent) BusPresence(ctx context.Context) ([]devicebus.Session, error) {
 			a.log.Warn("agent: ended sessions", "err", err)
 		}
 	}
+	if a.cfg.AntigravityRoot != "" {
+		hasAgy := false
+		for _, s := range all {
+			if s.Agent == string(transcript.AgentAntigravity) {
+				if _, confirmed := reg.reg.Held[devicebus.Ref{Agent: s.Agent, Session: s.SessionID}]; confirmed {
+					hasAgy = true
+					break
+				}
+			}
+		}
+		if hasAgy && !a.antigravityCatalogCurrent() {
+			_ = a.ensureAntigravityCatalog(ctx)
+		}
+	}
 	paths := a.transcriptsBySession()
 	var out []devicebus.Session
 	rollouts := map[string]bool{}
 	var agyPanes map[int]string
+	agyRefreshes := 0
 	for _, s := range all {
 		if ended[devicebus.Ref{Agent: s.Agent, Session: s.SessionID}] {
 			continue
@@ -750,6 +770,11 @@ func (a *Agent) BusPresence(ctx context.Context) ([]devicebus.Session, error) {
 			rollouts[t.path] = true
 		}
 		s.Withheld, s.Unplaced = a.reportState(ctx, key, paths[key])
+		if key.agent == transcript.AgentAntigravity && s.Unplaced && paths[key] != nil && agyRefreshes < 2 && !a.antigravityCatalogCurrent() {
+			agyRefreshes++
+			_ = a.ensureAntigravityCatalog(ctx)
+			s.Withheld, s.Unplaced = a.reportState(ctx, key, paths[key])
+		}
 		if !s.Withheld {
 			s.Title = a.busTitle(ctx, s)
 		}
@@ -1023,16 +1048,27 @@ func (a *Agent) BusWithheld(ctx context.Context, ref string) (string, error) {
 		a.mu.Unlock()
 	}
 	if len(pending) > 0 {
-		return "", &devicebus.PlacementPending{Session: pending[0], Confirm: func(ctx context.Context) bool {
-			// Discovery may retire a target during placement. Keep every local
-			// match to this ref subject to a positive policy decision.
-			for _, id := range pending {
-				if withheld, unplaced := a.antigravityReportState(ctx, id); withheld || unplaced {
-					return false
+		slices.Sort(pending)
+		return "", &devicebus.PlacementPending{
+			Session: pending[0],
+			Epoch:   a.antigravityCatalogSeq(),
+			Confirm: func(ctx context.Context) bool {
+				// Discovery may retire a target during placement. Keep every local
+				// match to this ref subject to a positive policy decision.
+				for _, id := range pending {
+					withheld, unplaced := a.antigravityReportState(ctx, id)
+					if unplaced && a.antigravityTracked(id) && !a.antigravityCatalogCurrent() {
+						if a.ensureAntigravityCatalog(ctx) == nil {
+							withheld, unplaced = a.antigravityReportState(ctx, id)
+						}
+					}
+					if withheld || unplaced {
+						return false
+					}
 				}
-			}
-			return true
-		}}
+				return true
+			},
+		}
 	}
 	return "", nil
 }
@@ -1202,12 +1238,13 @@ func (a *Agent) reportState(ctx context.Context, key placeKey, t *target) (withh
 		return true, false // a store this device does not read
 	}
 	if key.agent == transcript.AgentAntigravity {
-		// A refresh changes workspace placements before publishing the new
-		// catalog. Do not report against the intermediate state.
-		if t == nil || !a.captureScopeMu.TryRLock() {
+		if t == nil {
 			return true, true
 		}
-		defer a.captureScopeMu.RUnlock()
+		// A refresh changes workspace placements before publishing the new
+		// catalog. Do not report against the intermediate state.
+		a.agyCatalogMu.RLock()
+		defer a.agyCatalogMu.RUnlock()
 		if !a.antigravityCatalogCurrent() {
 			return true, true
 		}

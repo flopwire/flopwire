@@ -119,6 +119,9 @@ func (b *Bus) Send(ctx context.Context, req busproto.SendRequest) (busproto.Send
 // could not be verified while checking a recipient or reference.
 type PlacementPending struct {
 	Session string
+	// Epoch is an optional monotonic catalog epoch; nonzero advancement across
+	// retries indicates external churn after progress.
+	Epoch uint64
 	// Confirm rechecks the local identities that triggered placement, even
 	// when discovery no longer finds them by the original ref.
 	Confirm func(context.Context) bool
@@ -128,6 +131,8 @@ func (p *PlacementPending) Error() string {
 	return fmt.Sprintf("workspace policy for session %s is unresolved", p.Session)
 }
 
+const maxPlacementAttempts = 4
+
 // checkSharedSend validates every session and repo the request can disclose.
 func (b *Bus) checkSharedSend(ctx context.Context, req busproto.SendRequest, rawRefs []string, rawRepo string, wait bool) error {
 	err := b.checkSendPolicy(ctx, req, rawRefs, rawRepo, wait)
@@ -136,24 +141,47 @@ func (b *Bus) checkSharedSend(ctx context.Context, req busproto.SendRequest, raw
 		return err
 	}
 	if wait {
-		if placed := b.requestPlacement(ctx, pending.Session); placed != nil {
-			timer := time.NewTimer(PlaceWait)
-			defer timer.Stop()
+		confirms := []func(context.Context) bool{pending.Confirm}
+		timer := time.NewTimer(PlaceWait)
+		defer timer.Stop()
+		for range maxPlacementAttempts {
+			placed := b.requestPlacement(ctx, pending.Session)
+			if placed == nil {
+				break
+			}
+			timedOut := false
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-timer.C:
+				timedOut = true
 			case <-placed:
 			}
 			// The refresh may also have changed the sender, an earlier ref,
 			// or the original envelope of a retry. Recheck the entire send.
 			err = b.checkSendPolicy(ctx, req, rawRefs, rawRepo, false)
 			if err == nil {
-				if pending.Confirm != nil && pending.Confirm(ctx) {
+				allConfirmed := true
+				for _, confirm := range confirms {
+					if confirm == nil || !confirm(ctx) {
+						allConfirmed = false
+						break
+					}
+				}
+				if allConfirmed {
 					return nil
 				}
-			} else if !errors.As(err, &pending) {
+				break
+			}
+			var next *PlacementPending
+			if !errors.As(err, &next) {
 				return err
+			}
+			progressed := next.Session != pending.Session || (next.Epoch != 0 && next.Epoch != pending.Epoch)
+			pending = next
+			confirms = append(confirms, next.Confirm)
+			if timedOut || !progressed {
+				break
 			}
 		}
 	}

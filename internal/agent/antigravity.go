@@ -104,9 +104,12 @@ func (a *Agent) watchAntigravity(now time.Time, add func(string)) {
 	}
 }
 
+const antigravityCatalogReadAttempts = 4
+
 type antigravityCatalog struct {
 	stamp [3]transcript.Identity
 	ready bool
+	seq   uint64
 	rows  map[string]antigravity.Metadata
 }
 
@@ -137,16 +140,33 @@ func (a *Agent) antigravityCatalogCurrent() bool {
 	return err == nil && a.agyCatalog.ready && stamp == a.agyCatalog.stamp
 }
 
+func (a *Agent) antigravityCatalogSeq() uint64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.agyCatalog.seq
+}
+
+func (a *Agent) antigravityTracked(id string) bool {
+	if a.cfg.AntigravityRoot == "" || id == "" {
+		return false
+	}
+	path := antigravityPath(a.cfg.AntigravityRoot, id)
+	a.mu.Lock()
+	t := a.targets[path]
+	a.mu.Unlock()
+	return t != nil
+}
+
 // A queued upload or send can reconcile a vendor write before the next sweep.
 func (a *Agent) ensureAntigravityCatalog(ctx context.Context) error {
 	if a.antigravityCatalogCurrent() {
 		return nil
 	}
-	a.refreshAntigravityMetadata(ctx, &found{})
+	settled := a.refreshAntigravityMetadataScope(ctx, &found{}, false)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !a.antigravityCatalogCurrent() {
+	if !settled || !a.antigravityCatalogCurrent() {
 		return errAntigravityCatalogPending
 	}
 	return nil
@@ -263,73 +283,127 @@ func (a *Agent) antigravityLineage(id string) *syncproto.AntigravityLineage {
 // refreshAntigravityMetadata reconciles catalog edits independently of
 // transcript watermarks, before the ordinary gates can index or offer a file.
 func (a *Agent) refreshAntigravityMetadata(ctx context.Context, f *found) {
+	a.refreshAntigravityMetadataScope(ctx, f, false)
+}
+
+func (a *Agent) refreshAntigravityMetadataScope(ctx context.Context, f *found, scopeHeld bool) bool {
 	if a.cfg.AntigravityRoot == "" {
-		return
+		return false
 	}
-	a.captureScopeMu.Lock()
-	defer a.captureScopeMu.Unlock()
+	a.agyCatalogMu.Lock()
 	if ctx.Err() != nil {
-		return
+		a.agyCatalogMu.Unlock()
+		return false
 	}
-	// Read the stamp under the lock so concurrent callers can reuse the
-	// snapshot published by the previous refresh.
-	stamp, err := a.antigravityCatalogStamp()
+	settled, needWithhold := a.refreshAntigravityMetadataLocked(ctx, f)
+	a.agyCatalogMu.Unlock()
+	if needWithhold {
+		a.kickWithholdsScope(ctx, scopeHeld)
+	}
+	return settled
+}
+
+func (a *Agent) refreshAntigravityMetadataLocked(ctx context.Context, f *found) (settled, needWithhold bool) {
 	a.mu.Lock()
 	old := a.agyCatalog
 	a.mu.Unlock()
 	current := old
-	if err != nil || !old.ready || stamp != old.stamp {
-		current = antigravityCatalog{stamp: stamp}
-		if err == nil {
-			current.rows, err = antigravity.ReadAllMetadata(ctx, a.antigravityCatalogPath())
-		}
-		if err == nil {
-			if after, statErr := a.antigravityCatalogStamp(); statErr == nil && stamp == after {
-				current.ready = true
+	stamp, err := a.antigravityCatalogStamp()
+	if err == nil && old.ready && stamp == old.stamp {
+		settled = true
+	} else {
+		var (
+			lastStamp    [3]transcript.Identity
+			lastRows     map[string]antigravity.Metadata
+			haveSnapshot bool
+			cacheStable  bool
+		)
+		for range antigravityCatalogReadAttempts {
+			if ctx.Err() != nil {
+				return false, false
 			}
-		} else {
+			before, readErr := a.antigravityCatalogStamp()
+			if readErr != nil {
+				err = readErr
+				break
+			}
+			rows, readErr := antigravity.ReadAllMetadata(ctx, a.antigravityCatalogPath())
+			if readErr != nil {
+				err = readErr
+				break
+			}
+			after, readErr := a.antigravityCatalogStamp()
+			if readErr != nil {
+				err = readErr
+				break
+			}
+			lastStamp, lastRows, haveSnapshot, cacheStable, err = before, rows, true, before[2] == after[2], nil
+			if before == after {
+				settled = true
+				break
+			}
+		}
+		if ctx.Err() != nil {
+			return false, false
+		}
+		switch {
+		case err != nil:
+			current = antigravityCatalog{stamp: lastStamp, seq: old.seq}
 			a.log.Warn("agent: reading Antigravity workspace catalog", "err", err)
+		case haveSnapshot:
+			// Keep ready=true when the JSON fallback cache was unchanged (SQLite SELECT is
+			// snapshot-consistent) so existing placements are retained; stamp stays stale so bus/upload fail closed.
+			current = antigravityCatalog{stamp: lastStamp, ready: settled || cacheStable, seq: old.seq + 1, rows: lastRows}
 		}
 	}
-	changed := old.ready != current.ready || old.stamp != current.stamp
+	changed := old.ready != current.ready || old.stamp != current.stamp || old.seq != current.seq
+	type pendingTarget struct {
+		path     string
+		t        *target
+		isNew    bool
+		sourceID int64
+	}
 	a.mu.Lock()
-	pending := make(map[string]*target)
+	seen := make(map[string]bool)
+	var pending []pendingTarget
 	if changed {
 		for path, t := range a.targets {
 			if t.src.Agent == transcript.AgentAntigravity {
-				pending[path] = t
+				seen[path] = true
+				pending = append(pending, pendingTarget{path: path, t: t, isNew: false, sourceID: t.sourceID})
 			}
 		}
 	}
 	for _, t := range f.targets {
-		if t.src.Agent == transcript.AgentAntigravity && a.targets[t.path] == nil {
-			pending[t.path] = t
+		if t.src.Agent == transcript.AgentAntigravity && a.targets[t.path] == nil && !seen[t.path] {
+			seen[t.path] = true
+			pending = append(pending, pendingTarget{path: t.path, t: t, isNew: true, sourceID: t.sourceID})
 		}
 	}
 	a.mu.Unlock()
-	for path, t := range pending {
+	for _, p := range pending {
+		path, t := p.path, p.t
 		dirs, ready := current.workspaces(t.src.SessionKey)
 		previous, wasReady := old.workspaces(t.src.SessionKey)
-		a.mu.Lock()
-		isNew := a.targets[path] == nil
-		sourceID := t.sourceID
-		a.mu.Unlock()
 		lineage := current.lineage(t.src.SessionKey)
 		lineageChanged := !sameAntigravityLineage(lineage, old.lineage(t.src.SessionKey))
-		if !isNew && !lineageChanged && ready == wasReady && slices.Equal(dirs, previous) {
+		if !p.isNew && !lineageChanged && ready == wasReady && slices.Equal(dirs, previous) {
 			continue
 		}
 		if ready {
-			tt, err := a.recordCwds(ctx, t, dirs)
-			if err == nil {
-				_, err = a.tighten(ctx, t, sourceID, tt)
+			tt, recErr := a.recordCwds(ctx, t, dirs)
+			if recErr == nil {
+				var w bool
+				_, w, recErr = a.tightenScope(ctx, t, p.sourceID, tt, false)
+				needWithhold = needWithhold || w
 			}
-			if err == nil && sourceID != 0 && lineageChanged && lineage != nil {
-				err = a.store.UpdateAntigravityLineage(ctx, sourceID, t.src.SessionKey, lineage.ParentSessionID, lineage.Depth)
+			if recErr == nil && p.sourceID != 0 && lineageChanged && lineage != nil {
+				recErr = a.store.UpdateAntigravityLineage(ctx, p.sourceID, t.src.SessionKey, lineage.ParentSessionID, lineage.Depth)
 			}
-			if err != nil {
+			if recErr != nil {
 				current.ready = false
-				a.log.Warn("agent: reconciling Antigravity workspace policy", "err", err)
+				settled = false
+				a.log.Warn("agent: reconciling Antigravity workspace policy", "err", recErr)
 			}
 		}
 		a.mu.Lock()
@@ -343,6 +417,7 @@ func (a *Agent) refreshAntigravityMetadata(ctx context.Context, f *found) {
 	a.mu.Lock()
 	a.agyCatalog = current
 	a.mu.Unlock()
+	return settled, needWithhold
 }
 
 func sameAntigravityLineage(a, b *syncproto.AntigravityLineage) bool {
@@ -352,21 +427,56 @@ func sameAntigravityLineage(a, b *syncproto.AntigravityLineage) bool {
 	return *a == *b
 }
 
-// authorizeAntigravityCapture keeps the reconciled policy in force across
-// rooted capture and upload. The scheduler rechecks vendor changes before
-// a filesystem or network handover.
+// authorizeAntigravityCapture holds captureScopeMu.RLock() to order policy switches
+// against in-flight uploads, while verifyAntigravityCapture rechecks Antigravity
+// catalog policy and lineage under agyCatalogMu before each handover. Concurrent
+// catalog denials between a passing Check and server persistence are rejected by
+// server withhold tombstones.
 func (a *Agent) authorizeAntigravityCapture(ctx context.Context, spec devicesync.SourceSpec) (*devicesync.CaptureAuthorization, error) {
 	a.captureScopeMu.RLock()
-	check := func(context.Context) error {
-		if !a.antigravityCatalogCurrent() || !a.allowUpload(spec) ||
-			spec.AntigravityLineage != nil && !sameAntigravityLineage(spec.AntigravityLineage, a.antigravityLineage(spec.SessionKey)) {
+	if err := a.verifyAntigravityCapture(ctx, spec); err != nil {
+		a.captureScopeMu.RUnlock()
+		return nil, err
+	}
+	check := func(ctx context.Context) error {
+		return a.verifyAntigravityCapture(ctx, spec)
+	}
+	return &devicesync.CaptureAuthorization{LeaseOnly: true, Check: check, Release: a.captureScopeMu.RUnlock}, nil
+}
+
+// verifyAntigravityCapture checks capture authorization while the caller holds
+// captureScopeMu.RLock(). On a stale catalog it refreshes under agyCatalogMu
+// and verifies policy and lineage atomically before releasing agyCatalogMu.
+func (a *Agent) verifyAntigravityCapture(ctx context.Context, spec devicesync.SourceSpec) error {
+	a.agyCatalogMu.RLock()
+	if a.antigravityCatalogCurrent() {
+		ok := a.allowUpload(spec) &&
+			(spec.AntigravityLineage == nil || sameAntigravityLineage(spec.AntigravityLineage, a.antigravityLineage(spec.SessionKey)))
+		a.agyCatalogMu.RUnlock()
+		if !ok {
 			return errAntigravityCatalogPending
 		}
 		return nil
 	}
-	if err := check(ctx); err != nil {
-		a.captureScopeMu.RUnlock()
-		return nil, err
+	a.agyCatalogMu.RUnlock()
+
+	a.agyCatalogMu.Lock()
+	if ctx.Err() != nil {
+		a.agyCatalogMu.Unlock()
+		return ctx.Err()
 	}
-	return &devicesync.CaptureAuthorization{LeaseOnly: true, Check: check, Release: a.captureScopeMu.RUnlock}, nil
+	settled, needWithhold := a.refreshAntigravityMetadataLocked(ctx, &found{})
+	ok := ctx.Err() == nil && settled && a.allowUpload(spec) &&
+		(spec.AntigravityLineage == nil || sameAntigravityLineage(spec.AntigravityLineage, a.antigravityLineage(spec.SessionKey)))
+	a.agyCatalogMu.Unlock()
+	if needWithhold {
+		a.kickWithholdsScope(ctx, true)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !ok {
+		return errAntigravityCatalogPending
+	}
+	return nil
 }

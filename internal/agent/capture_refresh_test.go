@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/flopwire/flopwire/internal/devicesync"
 	"github.com/flopwire/flopwire/internal/localindex"
@@ -81,6 +82,35 @@ func TestCaptureAuthorizationUnrelatedCollectorStillRefreshesPathPolicy(t *testi
 	}
 	if calls := captureRefreshCalls(f.a) - before; calls != 0 {
 		t.Fatalf("path-policy checks triggered %d unrelated desktop refreshes", calls)
+	}
+}
+
+func TestRefreshPolicyNoopSkipsCaptureScopeLock(t *testing.T) {
+	f, rules, _ := rulesFixture(t, "-")
+	f.once()
+	sp, ok := f.rec.spec(f.path(codexActive))
+	if !ok {
+		t.Fatal("Codex fixture was not offered for upload")
+	}
+
+	f.a.captureScopeMu.RLock()
+	done := make(chan struct{})
+	go func() {
+		f.a.refreshPolicy(ctx, false)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		f.a.captureScopeMu.RUnlock()
+		t.Fatal("unchanged refreshPolicy blocked on captureScopeMu")
+	}
+	f.a.captureScopeMu.RUnlock()
+
+	writeRules(t, rules, "deny /tmp/oracle-gamma")
+	f.a.refreshPolicy(ctx, false)
+	if f.a.allowUpload(sp) {
+		t.Fatal("changed user rules file was not applied by refreshPolicy")
 	}
 }
 
