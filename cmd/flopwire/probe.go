@@ -310,7 +310,8 @@ func runProbe(ctx context.Context, o probeOpts, log io.Writer) (probeReport, err
 		p.claudeDir = filepath.Join(p.home, ".claude")
 	}
 	rep.home = p.home
-	if err := p.makeDir(); err != nil {
+	needShortCodexSocket := slices.Contains(o.cases, caseNativeWake) && slices.Contains(harnesses, transcript.AgentCodex)
+	if err := p.makeDir(needShortCodexSocket); err != nil {
 		return rep, err
 	}
 	rep.Dir = p.dir
@@ -347,10 +348,34 @@ func runProbe(ctx context.Context, o probeOpts, log io.Writer) (probeReport, err
 	return rep, nil
 }
 
-func (p *prober) makeDir() error {
+const maxProbeUnixSocketPath = 100 // sun_path is 104 bytes on macOS
+
+func codexControlSocketPath(dir string) string {
+	return filepath.Join(dir, "codex", "home", "app-server-control", "app-server-control.sock")
+}
+
+func (p *prober) makeDir(needShortCodexSocket bool) error {
 	dir := p.o.dir
-	if dir == "" {
-		d, err := os.MkdirTemp("", "flopwire-probe-")
+	created := dir == ""
+	if created {
+		var d string
+		var err error
+		if needShortCodexSocket {
+			tmp := os.TempDir()
+			if realTmp, rerr := filepath.EvalSymlinks(tmp); rerr == nil {
+				tmp = realTmp
+			}
+			if len(codexControlSocketPath(filepath.Join(tmp, "flopwire-probe-0000000000"))) > maxProbeUnixSocketPath {
+				d, err = os.MkdirTemp("/tmp", "fwp-")
+				if err != nil {
+					d, err = os.MkdirTemp("", "fwp-")
+				}
+			} else {
+				d, err = os.MkdirTemp("", "flopwire-probe-")
+			}
+		} else {
+			d, err = os.MkdirTemp("", "flopwire-probe-")
+		}
 		if err != nil {
 			return err
 		}
@@ -362,7 +387,18 @@ func (p *prober) makeDir() error {
 	// on macOS); the hooks, the trust entry and the verdicts must agree.
 	real, err := filepath.EvalSymlinks(dir)
 	if err != nil {
+		if created {
+			_ = os.RemoveAll(dir)
+		}
 		return err
+	}
+	if needShortCodexSocket {
+		if sock := codexControlSocketPath(real); len(sock) > maxProbeUnixSocketPath {
+			if created {
+				_ = os.RemoveAll(real)
+			}
+			return fmt.Errorf("probe: scratch dir %s puts Codex's app-server-control.sock at %d bytes (limit %d for Unix domain sockets); pass a shorter --dir such as /tmp/fwp", real, len(sock), maxProbeUnixSocketPath)
+		}
 	}
 	p.dir = real
 	return nil
@@ -494,8 +530,8 @@ func (p *prober) startAgent(ctx context.Context) (stop func(), err error) {
 		return func() {}, nil
 	}
 	p.sock = filepath.Join(p.dir, "agent.sock")
-	sockDir := ""          // a short directory for the socket, removed at the end
-	if len(p.sock) > 100 { // sun_path is 104 bytes on macOS
+	sockDir := "" // a short directory for the socket, removed at the end
+	if len(p.sock) > maxProbeUnixSocketPath {
 		d, err := os.MkdirTemp("/tmp", "fwp-")
 		if err != nil {
 			return nil, err
