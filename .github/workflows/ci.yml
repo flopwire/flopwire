@@ -52,7 +52,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v7
         with:
-          go-version: "1.26.6"
+          go-version: "1.27.5"
           cache: false
       # plugins/opencode's test drives the opencode plugin with node; it
       # fails, not skips, without node under CI.
@@ -133,7 +133,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v7
         with:
-          go-version: "1.26.6"
+          go-version: "1.27.5"
           cache: true
       - uses: pnpm/action-setup@v6
         with:
@@ -215,7 +215,7 @@ jobs:
       - if: needs.scope.outputs.full == 'true'
         uses: actions/setup-go@v7
         with:
-          go-version: "1.26.6"
+          go-version: "1.27.5"
           cache: false
       - if: needs.scope.outputs.full == 'true'
         uses: actions/download-artifact@v8
