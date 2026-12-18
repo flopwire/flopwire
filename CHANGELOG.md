@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.6.4](https://github.com/flopwire/flopwire/compare/v0.6.3...v0.6.4) (2026-12-18)
+
+
+### Bug Fixes
+
+* **agent:** decouple Antigravity catalog locking and refresh on WAL churn ([#495](https://github.com/flopwire/flopwire/issues/495)) ([4c1bc8d](https://github.com/flopwire/flopwire/commit/4c1bc8d1a81400544b11d5f421d80a6513dd3d8d))
+* shorten Codex probe scratch dir for Unix sockets and match Go 1.27 JSON UTF-8 length ([#491](https://github.com/flopwire/flopwire/issues/491)) ([f0e29cd](https://github.com/flopwire/flopwire/commit/f0e29cd6f44f1f0df79d146965ce8fbe5dc53175))
+
 ## [0.6.3](https://github.com/flopwire/flopwire/compare/v0.6.2...v0.6.3) (2026-12-13)
 
 
