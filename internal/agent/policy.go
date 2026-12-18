@@ -120,6 +120,14 @@ func (a *Agent) refreshPolicy(ctx context.Context, fetch bool) {
 		}
 
 	}
+	if fetched == nil {
+		a.polMu.Lock()
+		unchanged := a.polApplied && a.polLoaded && (a.cfg.UserRules == "" || stampOf(a.cfg.UserRules) == a.userStamp)
+		a.polMu.Unlock()
+		if unchanged {
+			return
+		}
+	}
 	a.captureScopeMu.Lock()
 	defer a.captureScopeMu.Unlock()
 	a.polMu.Lock()
@@ -1249,8 +1257,13 @@ func (a *Agent) recordCwds(ctx context.Context, t *target, cwds []string) (*tigh
 // delete what it holds of the session (sendWithholds); without a way to
 // ask, the copies stay there and the status says so.
 func (a *Agent) tighten(ctx context.Context, t *target, sourceID int64, tt *tightening) (denied bool, err error) {
+	denied, _, err = a.tightenScope(ctx, t, sourceID, tt, true)
+	return denied, err
+}
+
+func (a *Agent) tightenScope(ctx context.Context, t *target, sourceID int64, tt *tightening, kick bool) (denied, needWithhold bool, err error) {
 	if tt == nil {
-		return false, nil
+		return false, false, nil
 	}
 	d := tt.now
 	a.log.Warn("agent: path rules: a directory the session named later tightens its verdict; no further upload",
@@ -1262,19 +1275,23 @@ func (a *Agent) tighten(ctx context.Context, t *target, sourceID int64, tt *tigh
 		// enforce purged the session's conversations by session id; this
 		// transcript's rows go by source too.
 		if err := a.purgeSource(ctx, sourceID, d); err != nil {
-			return true, err
+			return true, false, err
 		}
 	}
 	switch {
 	case tt.withhold:
 		a.log.Warn("agent: path rules: asking the server to delete what was uploaded of this session", "session", tt.name)
-		a.kickWithholdsLocked(ctx)
+		if kick {
+			a.kickWithholdsLocked(ctx)
+		} else {
+			needWithhold = true
+		}
 	case a.cfg.Sync != nil && tt.was.Mode == pathpolicy.Allow:
 		a.noteServerCopies(1, []string{tt.name})
 		a.log.Warn("agent: path rules: what was uploaded of this session before stays on the server; " +
 			"the owner or an admin must delete it there")
 	}
-	return d.Mode == pathpolicy.Deny, nil
+	return d.Mode == pathpolicy.Deny, needWithhold, nil
 }
 
 // kickWithholds sends the server deletions owed (sendWithholds): in the

@@ -230,6 +230,20 @@ func (a *Agent) indexTranscript(ctx context.Context, t *target) (bool, error) {
 	if err != nil {
 		return true, err
 	}
+	if !denied && t.src.Agent == transcript.AgentAntigravity {
+		a.agyCatalogMu.RLock()
+		d, known, _ := a.decisionOf(a.policy(), t)
+		a.agyCatalogMu.RUnlock()
+		if known && d.Mode == pathpolicy.Deny {
+			if err := a.store.Sync(ctx); err != nil {
+				return true, err
+			}
+			if err := a.purgeSource(ctx, st.ID, d); err != nil {
+				return true, err
+			}
+			denied = true
+		}
+	}
 	if !denied {
 		// A transcript the rules now deny gives nothing, a read neither (D18).
 		a.markRead(ctx, &sink.reads)

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/flopwire/flopwire/internal/busproto"
 	"github.com/flopwire/flopwire/internal/devicebus"
@@ -533,5 +534,321 @@ func TestReplyRefreshesAntigravityRecipientAndRefs(t *testing.T) {
 				t.Fatalf("denied reply: err=%v, sends=%d", err, len(srv.requests))
 			}
 		})
+	}
+}
+
+func openTestAntigravityCatalogDB(t *testing.T, dbPath string, workspacesJSON string, sessions ...string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { db.Close() })
+	if _, err := db.Exec(`PRAGMA journal_mode=WAL; CREATE TABLE conversation_summaries (
+		conversation_id TEXT PRIMARY KEY, workspace_uris TEXT, title TEXT, parent_conversation_id TEXT, nesting_depth INTEGER
+	)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, sid := range sessions {
+		if _, err := db.Exec(`INSERT INTO conversation_summaries VALUES (?, ?, '', '', 0)`, sid, workspacesJSON); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return db
+}
+
+func TestAntigravitySendNotBlockedByCaptureScopeLock(t *testing.T) {
+	f := newFixture(t, "-")
+	f.cfg.AntigravityRoot = f.path("brain")
+	srv := &antigravitySendRecorder{}
+	b, err := devicebus.Open(f.path("bus.db"), devicebus.Config{
+		Connect: func() (devicebus.Server, string) { return srv, "test" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { b.Close() })
+	f.cfg.Bus = b
+	f.restart()
+
+	path := antigravityPath(f.cfg.AntigravityRoot, agySession)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(agyInput), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeAntigravityWorkspace(t, f.home, f.home)
+	f.once()
+	f.a.markDiscovered()
+
+	// Invalidate the catalog so Send must refresh it.
+	writeAntigravityWorkspace(t, f.home, f.home, f.home)
+
+	// Hold captureScopeMu.RLock() and queue a Lock() writer until TryRLock fails.
+	f.a.captureScopeMu.RLock()
+	writerDone := make(chan struct{})
+	go func() {
+		f.a.captureScopeMu.Lock()
+		f.a.captureScopeMu.Unlock()
+		close(writerDone)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for f.a.captureScopeMu.TryRLock() {
+		f.a.captureScopeMu.RUnlock()
+		if time.Now().After(deadline) {
+			f.a.captureScopeMu.RUnlock()
+			<-writerDone
+			t.Fatal("writer did not queue on captureScopeMu")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	sendCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_, sendErr := b.Send(sendCtx, busproto.SendRequest{
+		FromAgent:   "claude",
+		FromSession: alphaID,
+		To:          agySession,
+		Body:        "not blocked by captureScopeMu",
+	})
+	f.a.captureScopeMu.RUnlock()
+	<-writerDone
+
+	if sendErr != nil {
+		t.Fatalf("send failed under captureScopeMu contention: %v", sendErr)
+	}
+	if len(srv.requests) != 1 || srv.requests[0].To != agySession {
+		t.Fatalf("unexpected forwarded sends: %+v", srv.requests)
+	}
+}
+
+func TestAntigravityPresenceSurvivesUnrelatedCatalogWrite(t *testing.T) {
+	f := newFixture(t, "-")
+	f.cfg.AntigravityRoot = f.path("brain")
+	f.restart()
+	f.a.antigravityHolders = func(context.Context, string) (map[string]int, bool) {
+		return map[string]int{agySession: 4242}, true
+	}
+	f.a.procName = func(int) string { return "agy" }
+	f.a.procStart = func(int) (time.Time, bool) { return time.Unix(1700000000, 0), true }
+
+	path := antigravityPath(f.cfg.AntigravityRoot, agySession)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(agyInput), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const otherSession = "84ced349-89e3-4e73-9f15-dcbf5e0a958c"
+	workspaces, err := json.Marshal([]string{(&url.URL{Scheme: "file", Path: f.home}).String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := openTestAntigravityCatalogDB(t, f.path("conversation_summaries.db"), string(workspaces), agySession, otherSession)
+	f.once()
+	f.a.markDiscovered()
+
+	if _, err := db.Exec(`UPDATE conversation_summaries SET title = 'unrelated update' WHERE conversation_id = ?`, otherSession); err != nil {
+		t.Fatal(err)
+	}
+	sessions, err := f.a.BusPresence(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range sessions {
+		if s.Agent == string(transcript.AgentAntigravity) && s.SessionID == agySession {
+			if s.Withheld || s.Unplaced {
+				t.Fatalf("Antigravity session withheld=%v unplaced=%v after unrelated WAL write", s.Withheld, s.Unplaced)
+			}
+			return
+		}
+	}
+	t.Fatalf("Antigravity session %s missing from BusPresence after unrelated WAL write", agySession)
+}
+
+func TestAntigravityCaptureCheckSurvivesUnrelatedWALWrite(t *testing.T) {
+	f := newFixture(t, "-")
+	f.cfg.AntigravityRoot = f.path("brain")
+	blocked := f.path("private")
+	if err := os.MkdirAll(blocked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.cfg.UserRuleList = []string{"deny:" + blocked}
+	f.restart()
+
+	path := antigravityPath(f.cfg.AntigravityRoot, agySession)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(agyInput), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const otherSession = "84ced349-89e3-4e73-9f15-dcbf5e0a958c"
+	allowedWS, err := json.Marshal([]string{(&url.URL{Scheme: "file", Path: f.home}).String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := openTestAntigravityCatalogDB(t, f.path("conversation_summaries.db"), string(allowedWS), agySession, otherSession)
+	f.once()
+
+	spec, ok := f.rec.spec(path)
+	if !ok {
+		t.Fatal("Antigravity source was not offered to sync")
+	}
+	auth, err := f.a.authorizeCapture(ctx, spec)
+	if err != nil {
+		t.Fatalf("authorizeCapture: %v", err)
+	}
+	defer auth.Release()
+
+	if _, err := db.Exec(`UPDATE conversation_summaries SET title = 'unrelated step' WHERE conversation_id = ?`, otherSession); err != nil {
+		t.Fatal(err)
+	}
+	if err := auth.Check(ctx); err != nil {
+		t.Fatalf("unrelated WAL write aborted capture check: %v", err)
+	}
+
+	deniedWS, err := json.Marshal([]string{
+		(&url.URL{Scheme: "file", Path: f.home}).String(),
+		(&url.URL{Scheme: "file", Path: blocked}).String(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE conversation_summaries SET workspace_uris = ? WHERE conversation_id = ?`, string(deniedWS), agySession); err != nil {
+		t.Fatal(err)
+	}
+	if err := auth.Check(ctx); err == nil {
+		t.Fatal("capture check authorized session after denied workspace was added")
+	}
+}
+
+func TestAntigravitySendSurvivesConcurrentWALChurn(t *testing.T) {
+	f := newFixture(t, "-")
+	f.cfg.AntigravityRoot = f.path("brain")
+	srv := &antigravitySendRecorder{}
+	b, err := devicebus.Open(f.path("bus.db"), devicebus.Config{
+		Connect: func() (devicebus.Server, string) { return srv, "test" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { b.Close() })
+	f.cfg.Bus = b
+	f.restart()
+
+	path := antigravityPath(f.cfg.AntigravityRoot, agySession)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(agyInput), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const otherSession = "84ced349-89e3-4e73-9f15-dcbf5e0a958c"
+	workspaces, err := json.Marshal([]string{(&url.URL{Scheme: "file", Path: f.home}).String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := openTestAntigravityCatalogDB(t, f.path("conversation_summaries.db"), string(workspaces), agySession, otherSession)
+	f.once()
+	f.a.markDiscovered()
+
+	stop := make(chan struct{})
+	churnDone := make(chan struct{})
+	go func() {
+		defer close(churnDone)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_, _ = db.Exec(`UPDATE conversation_summaries SET title = ? WHERE conversation_id = ?`,
+				"churn-"+string(rune('a'+i%26)), otherSession)
+			time.Sleep(60 * time.Millisecond)
+		}
+	}()
+	defer func() {
+		close(stop)
+		<-churnDone
+	}()
+
+	const sends = 10
+	for i := range sends {
+		if _, err := db.Exec(`UPDATE conversation_summaries SET title = ? WHERE conversation_id = ?`,
+			"pre-send-"+string(rune('0'+i)), otherSession); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.Send(ctx, busproto.SendRequest{
+			FromAgent:   "claude",
+			FromSession: alphaID,
+			To:          agySession,
+			Body:        "message under WAL churn " + string(rune('0'+i)),
+		}); err != nil {
+			t.Fatalf("send %d failed under concurrent WAL churn: %v", i, err)
+		}
+	}
+	if len(srv.requests) != sends {
+		t.Fatalf("forwarded sends = %d, want %d", len(srv.requests), sends)
+	}
+}
+
+func TestAntigravityConcurrentDenyDuringIndexPurgesLocalRows(t *testing.T) {
+	f := newFixture(t, "-")
+	f.cfg.AntigravityRoot = f.path("brain")
+	blocked := f.path("private")
+	if err := os.MkdirAll(blocked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.cfg.UserRuleList = []string{"deny:" + blocked}
+	f.restart()
+
+	path := antigravityPath(f.cfg.AntigravityRoot, agySession)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(agyInput), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	allowedWS, err := json.Marshal([]string{(&url.URL{Scheme: "file", Path: f.home}).String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deniedWS, err := json.Marshal([]string{
+		(&url.URL{Scheme: "file", Path: f.home}).String(),
+		(&url.URL{Scheme: "file", Path: blocked}).String(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := openTestAntigravityCatalogDB(t, f.path("conversation_summaries.db"), string(allowedWS), agySession)
+
+	parser := f.a.antigravity.(*antigravity.Parser)
+	origLookup := parser.LookupMetadata
+	var triggered atomic.Bool
+	parser.LookupMetadata = func(callCtx context.Context, id string) (antigravity.Metadata, error) {
+		if id == agySession && triggered.CompareAndSwap(false, true) {
+			if _, err := db.Exec(`UPDATE conversation_summaries SET workspace_uris = ? WHERE conversation_id = ?`,
+				string(deniedWS), agySession); err != nil {
+				return antigravity.Metadata{}, err
+			}
+			if err := f.a.ensureAntigravityCatalog(callCtx); err != nil {
+				return antigravity.Metadata{}, err
+			}
+		}
+		return origLookup(callCtx, id)
+	}
+
+	f.once()
+	if !triggered.Load() {
+		t.Fatal("LookupMetadata hook never triggered during Antigravity parse")
+	}
+	if hits := f.find("Antigravity canonical test prompt", true); len(hits) != 0 {
+		t.Fatalf("denied session left %d indexed matches after concurrent refresh", len(hits))
+	}
+	if n := f.count(`SELECT count(*) FROM conversations WHERE agent = 'antigravity' AND session_id = ?`, agySession); n != 0 {
+		t.Fatalf("denied session left %d conversation rows after concurrent refresh", n)
 	}
 }
