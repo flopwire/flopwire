@@ -275,9 +275,10 @@ type Bus struct {
 	localSeq           int64
 	// skewLows are the recent poll answers' lower bounds on the clocks'
 	// skew (learnSkew); the poll loop alone uses them.
-	skewLows       []time.Duration
-	references     map[referenceKey]referenceSnapshot
-	referenceEpoch uint64
+	skewLows            []time.Duration
+	wakesUnsupportedKey string
+	references          map[referenceKey]referenceSnapshot
+	referenceEpoch      uint64
 }
 
 // Open opens (creating) the local inbox at path.

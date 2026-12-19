@@ -156,8 +156,10 @@ func openStore(path string) (*store, error) {
 		return nil, fmt.Errorf("devicebus: unsupported schema version %d; inbox preserved", version)
 	}
 	if err := inTx(context.Background(), db, func(tx *sql.Tx) error {
-		_, err := tx.Exec(schema + failureSchema + retrySchema + wakeSchema + fmt.Sprintf("PRAGMA user_version = %d;", schemaVersion))
-		return err
+		if _, err := tx.Exec(schema + failureSchema + retrySchema + wakeSchema + fmt.Sprintf("PRAGMA user_version = %d;", schemaVersion)); err != nil {
+			return err
+		}
+		return ensureWakeColumns(tx)
 	}); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("devicebus: schema: %w", err)

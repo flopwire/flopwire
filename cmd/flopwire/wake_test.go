@@ -44,3 +44,61 @@ func TestExplicitWakeCLIAndMCP(t *testing.T) {
 		t.Fatal("ordinary send requested wake")
 	}
 }
+
+func TestInboxWakeOutcomeRendering(t *testing.T) {
+	asCaller(t, claudeSelf)
+	at := t0.Add(2 * time.Second)
+	fa := startFakeAgent(t, func(r agent.Request) agent.Response {
+		return agent.Response{OK: true, Inbox: &busproto.InboxResponse{Messages: []busproto.InboxItem{
+			{
+				Envelope: busproto.Envelope{
+					ID: "m-fail", ThreadID: "m-fail", From: claudeSelf.SessionID, FromAgent: "claude",
+					ToSession: peerID, ToAgent: "antigravity", ToUser: "gary@example.test", Addressed: "session",
+					Intent: busproto.IntentInform, Body: "wake fail", Sent: t0, ExpiresAt: t0.Add(time.Hour),
+					WakeRequested: true,
+				},
+				Direction: "sent", State: busproto.StateQueued,
+				WakeOutcome: busproto.WakeOutcomeFailed, WakeReason: busproto.WakeReasonComposerNotReady, WakeAt: &at,
+			},
+			{
+				Envelope: busproto.Envelope{
+					ID: "m-sub", ThreadID: "m-sub", From: claudeSelf.SessionID, FromAgent: "claude",
+					ToSession: peerID, ToAgent: "antigravity", ToUser: "gary@example.test", Addressed: "session",
+					Intent: busproto.IntentInform, Body: "wake ok", Sent: t0, ExpiresAt: t0.Add(time.Hour),
+					WakeRequested: true,
+				},
+				Direction: "sent", State: busproto.StateQueued,
+				WakeOutcome: busproto.WakeOutcomeSubmitted, WakeAt: &at,
+			},
+		}}}
+	})
+
+	raw, stderr, err := cliJSON(t, fa, "", "inbox", "--sent")
+	if err != nil || stderr != "" {
+		t.Fatalf("cliJSON err=%v stderr=%q", err, stderr)
+	}
+	var got inboxJSON
+	if err := json.Unmarshal([]byte(raw), &got); err != nil {
+		t.Fatalf("json decode: %v\n%s", err, raw)
+	}
+	if len(got.Messages) != 2 {
+		t.Fatalf("messages = %d", len(got.Messages))
+	}
+	if m := got.Messages[0]; m.WakeOutcome != busproto.WakeOutcomeFailed || m.WakeReason != busproto.WakeReasonComposerNotReady || m.WakeAt == nil {
+		t.Fatalf("failed json entry = %+v", m)
+	}
+	if m := got.Messages[1]; m.WakeOutcome != busproto.WakeOutcomeSubmitted || m.WakeAt == nil {
+		t.Fatalf("submitted json entry = %+v", m)
+	}
+
+	txt, err := cli(t, fa, "", "inbox", "--sent", "--text")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(txt, "wake: failed (composer_not_ready); message stays queued for hooks") {
+		t.Fatalf("missing failed wake line:\n%s", txt)
+	}
+	if !strings.Contains(txt, "wake: submitted (waiting for hook delivery)") {
+		t.Fatalf("missing submitted wake line:\n%s", txt)
+	}
+}

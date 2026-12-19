@@ -680,10 +680,16 @@ func (b *Bus) runAcks(ctx context.Context) {
 // message in this batch goes in the next. It returns how many entries it
 // sent (0: nothing owed).
 func (b *Bus) sendAcks(ctx context.Context) (int, string, error) {
+	srv, key := b.cfg.Connect()
+	b.mu.Lock()
+	skipWakes := b.wakesUnsupportedKey == key
+	b.mu.Unlock()
+
 	ids, err := b.st.owed(ctx, "owed", busproto.MaxAck)
 	var gone, ended, failed []string
 	var reads []busproto.ReadReceipt
 	var statuses []busproto.FailureAck
+	var wakes []busproto.WakeReport
 	if err == nil && len(ids) < busproto.MaxAck {
 		gone, ended, failed, err = b.st.reports(ctx, busproto.MaxAck-len(ids))
 	}
@@ -693,20 +699,32 @@ func (b *Bus) sendAcks(ctx context.Context) (int, string, error) {
 	if err == nil {
 		statuses, err = b.st.failureAcks(ctx, busproto.MaxAck-len(ids)-len(gone)-len(ended)-len(failed)-len(reads))
 	}
+	if err == nil && !skipWakes {
+		wakes, err = b.st.owedWakes(ctx, busproto.MaxAck-len(ids)-len(gone)-len(ended)-len(failed)-len(reads)-len(statuses))
+	}
 	if err != nil {
 		if ctx.Err() == nil {
 			b.log.Warn("devicebus: receipts", "err", err)
 		}
 		return 0, "", nil // the store failed; the next kick tries again
 	}
-	n := len(ids) + len(gone) + len(ended) + len(failed) + len(reads) + len(statuses)
+	n := len(ids) + len(gone) + len(ended) + len(failed) + len(reads) + len(statuses) + len(wakes)
 	if n == 0 {
 		return 0, "", nil
 	}
-	srv, key := b.cfg.Connect()
 	actx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	resp, err := srv.Ack(actx, busproto.AckRequest{IDs: ids, Undelivered: gone, SessionEnded: ended, PushFailed: failed, Read: reads, Failures: statuses})
+	resp, err := srv.Ack(actx, busproto.AckRequest{IDs: ids, Undelivered: gone, SessionEnded: ended, PushFailed: failed, Read: reads, Failures: statuses, Wakes: wakes})
 	cancel()
+	if err != nil {
+		var be *busproto.Error
+		if len(wakes) > 0 && n == len(wakes) && errors.As(err, &be) && be.Code == busproto.CodeBadRequest {
+			b.mu.Lock()
+			b.wakesUnsupportedKey = key
+			b.mu.Unlock()
+			b.log.Info("devicebus: server does not support wake reports; skipping until reconnect")
+			return 0, key, nil
+		}
+	}
 	if err == nil {
 		err = b.st.acked(ctx, resp.Acked, resp.Rejected)
 	}
@@ -724,6 +742,18 @@ func (b *Bus) sendAcks(ctx context.Context) (int, string, error) {
 	if err == nil {
 		err = b.st.failureRejected(ctx, resp.FailureRejected, statuses)
 	}
+	wakesIgnored := false
+	if err == nil && len(wakes) > 0 {
+		if len(resp.Wakes) == 0 && len(resp.WakeRejected) == 0 {
+			wakesIgnored = true
+			b.mu.Lock()
+			b.wakesUnsupportedKey = key
+			b.mu.Unlock()
+			b.log.Info("devicebus: server does not support wake reports; skipping until reconnect")
+		} else {
+			err = b.st.wakeAcked(ctx, resp.Wakes, resp.WakeRejected)
+		}
+	}
 	if err != nil {
 		return 0, key, err
 	}
@@ -732,6 +762,9 @@ func (b *Bus) sendAcks(ctx context.Context) (int, string, error) {
 	}
 	if len(resp.ReadRejected) > 0 {
 		b.log.Info("devicebus: read receipts rejected (not delivered to that session on this device)", "ids", resp.ReadRejected)
+	}
+	if wakesIgnored {
+		return n - len(wakes), key, nil
 	}
 	return n, key, nil
 }
