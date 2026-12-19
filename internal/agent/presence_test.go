@@ -954,6 +954,55 @@ func TestPresenceIdleEvidenceDoesNotCrossHarnesses(t *testing.T) {
 	}
 }
 
+func TestAntigravityIdleSurvivesUnreadHolders(t *testing.T) {
+	f := newFixture(t, "-")
+	f.cfg.AntigravityRoot = f.path("brain")
+	f.restart()
+	read := true
+	holders := map[string]int{agySession: 4242}
+	f.a.antigravityHolders = func(context.Context, string) (map[string]int, bool) {
+		return holders, read
+	}
+	f.a.procName = func(int) string { return "agy" }
+	f.a.procStart = func(int) (time.Time, bool) { return time.Unix(1700000000, 0), true }
+
+	path := antigravityPath(f.cfg.AntigravityRoot, agySession)
+	writeFile(t, path, agyInput)
+	f.once()
+
+	stopAt := time.Now().UTC().Truncate(time.Second)
+	at := stopAt
+	f.a.now = func() time.Time { return at }
+	f.a.noteHookEvent(string(transcript.AgentAntigravity), agySession, "Stop", stopAt)
+
+	at = stopAt.Add(2 * time.Hour)
+	if s, ok := f.presence(at)[agySession]; !ok || s.Busy || !s.IdleKnown || !s.IdleSince.Equal(stopAt) {
+		t.Fatalf("expected stopped Antigravity session idle since %v, got ok=%v %+v", stopAt, ok, s)
+	}
+
+	// Transient holder read failure must not prune idle evidence.
+	read = false
+	holders = nil
+	if _, ok := f.presence(at)[agySession]; ok {
+		t.Fatal("expected unread holders tick to omit unconfirmed Antigravity session")
+	}
+	read = true
+	holders = map[string]int{agySession: 4242}
+	if s, ok := f.presence(at)[agySession]; !ok || s.Busy || !s.IdleKnown || !s.IdleSince.Equal(stopAt) {
+		t.Fatalf("lost Antigravity idle evidence across unread holders tick: ok=%v %+v", ok, s)
+	}
+
+	// Confirmed absence (session closed) prunes stale hook state.
+	holders = map[string]int{}
+	f.presence(at)
+	f.a.turns.mu.Lock()
+	_, kept := f.a.turns.m[placeKey{transcript.AgentAntigravity, agySession}]
+	f.a.turns.mu.Unlock()
+	if kept {
+		t.Fatal("expected closed Antigravity session to be pruned from turns map")
+	}
+}
+
 func TestPresenceUncertainHoldersStayBoundedWithoutEnding(t *testing.T) {
 	for _, harness := range []string{"claude", "devin", "opencode"} {
 		for _, missing := range []string{"process-start", "registry-start", "store", "open-files"} {

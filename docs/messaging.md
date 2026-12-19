@@ -90,7 +90,10 @@ still apply. Each recipient device records an attempt before submitting
 native input, batches pending wake messages for a session into one input,
 and never automatically repeats an attempt, including after an ambiguous
 failure or restart. Messages stay in the normal hook queue after a native
-failure; the device agent logs the failure. A crash before submission can
+failure; the device agent logs the failure and reports `wake_outcome`,
+`wake_reason` (a content-free code such as `composer_not_ready` or
+`pane_not_found`), and `wake_at` for `inbox` visibility (best-effort;
+older servers ignore wake reports). A crash before submission can
 therefore leave the wake unperformed. A manual prompt still delivers the
 queued messages.
 

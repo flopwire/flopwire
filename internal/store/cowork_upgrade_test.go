@@ -37,7 +37,7 @@ func coworkUpgradeSnapshot(t *testing.T, pool *pgxpool.Pool, tables []string) ma
 		}
 		if table == "bus_messages" {
 			// Later additive columns have separate default assertions below.
-			expr = "to_jsonb(r)-'from_remote'-'from_main'-'retry_of'-'admission'-'wake_requested'"
+			expr = "to_jsonb(r)-'from_remote'-'from_main'-'retry_of'-'admission'-'wake_requested'-'wake_outcome'-'wake_reason'-'wake_at'"
 		}
 		if table == "bus_presence" {
 			expr = "to_jsonb(r)-'wake_supported'"
@@ -198,9 +198,9 @@ func TestCowork014DumpRestoreUpgrade(t *testing.T) {
 		OR antigravity_depth IS NOT NULL OR antigravity_lineage_observed_at IS NOT NULL`).Scan(&assignedLineage); err != nil || assignedLineage != 0 {
 		t.Fatalf("restore assigned Antigravity lineage to %d existing sources: %v", assignedLineage, err)
 	}
-	var wakeRequested, wakeSupported int
-	if err := restored.QueryRow(ctx, `SELECT (SELECT count(*) FROM bus_messages WHERE wake_requested),(SELECT count(*) FROM bus_presence WHERE wake_supported)`).Scan(&wakeRequested, &wakeSupported); err != nil || wakeRequested != 0 || wakeSupported != 0 {
-		t.Fatalf("upgrade enabled native wake on existing data: messages=%d presence=%d err=%v", wakeRequested, wakeSupported, err)
+	var wakeRequested, wakeSupported, wakeOutcomes int
+	if err := restored.QueryRow(ctx, `SELECT (SELECT count(*) FROM bus_messages WHERE wake_requested),(SELECT count(*) FROM bus_presence WHERE wake_supported),(SELECT count(*) FROM bus_messages WHERE wake_outcome<>'' OR wake_reason<>'' OR wake_at IS NOT NULL)`).Scan(&wakeRequested, &wakeSupported, &wakeOutcomes); err != nil || wakeRequested != 0 || wakeSupported != 0 || wakeOutcomes != 0 {
+		t.Fatalf("upgrade enabled native wake on existing data: messages=%d presence=%d outcomes=%d err=%v", wakeRequested, wakeSupported, wakeOutcomes, err)
 	}
 	var storedRules []byte
 	var ruleLines []string

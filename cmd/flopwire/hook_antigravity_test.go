@@ -55,9 +55,13 @@ func TestAntigravityHookDelivery(t *testing.T) {
 		}
 		events[req.Event]++
 	}
-	for _, e := range []string{evSessionStart, evUserPromptSubmit, "", "Stop"} {
-		if events[e] != 1 {
-			t.Fatalf("flush events = %+v", events)
+	want := map[string]int{evSessionStart: 1, evUserPromptSubmit: 1, "Stop": 2}
+	for e, n := range want {
+		if events[e] != n {
+			t.Fatalf("flush events = %+v, want %+v", events, want)
 		}
+	}
+	if events[""] != 0 {
+		t.Fatalf("unexpected empty event in flush events = %+v", events)
 	}
 }

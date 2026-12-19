@@ -321,7 +321,7 @@ func TestWakeEndToEndWithoutModels(t *testing.T) {
 						id, agent string
 						messages  []string
 					}{{e2eA, "claude", []string{passiveID, requestID}}, {target, harness, []string{reply.ID}}} {
-						e2eWait(t, "read receipts", func() bool {
+						e2eWait(t, "read receipts and wake outcomes", func() bool {
 							r, err := agent.Call(t.Context(), sock, agent.Request{Op: "inbox", Inbox: &busproto.InboxQuery{Session: who.id, Agent: who.agent, SentOnly: true}})
 							if err != nil || r.Inbox == nil {
 								return false
@@ -329,12 +329,44 @@ func TestWakeEndToEndWithoutModels(t *testing.T) {
 							count := 0
 							for _, id := range who.messages {
 								for _, m := range r.Inbox.Messages {
-									if m.ID == id && m.State == busproto.StateRead && m.ReadAt != nil {
-										count++
+									if m.ID != id || m.State != busproto.StateRead || m.ReadAt == nil {
+										continue
 									}
+									if id == requestID && (m.WakeOutcome != busproto.WakeOutcomeSubmitted || m.WakeReason != "" || m.WakeAt == nil) {
+										continue
+									}
+									if id == passiveID && (m.WakeOutcome != "" || m.WakeReason != "" || m.WakeAt != nil) {
+										continue
+									}
+									count++
 								}
 							}
 							return count == len(who.messages)
+						})
+					}
+					if harness == "claude" {
+						if err := os.Remove(nativePath); err != nil {
+							t.Fatal(err)
+						}
+						failedSent, err := busCLI(t, sock, e2eA, "", "send", target, "--wake", "--intent", "inform", "--", "WAKE-FAIL-SYNTHETIC")
+						if err != nil {
+							t.Fatal(err)
+						}
+						failedID := strings.Fields(failedSent)[1]
+						e2eWait(t, "failed wake outcome reported in inbox", func() bool {
+							r, err := agent.Call(t.Context(), sock, agent.Request{Op: "inbox", Inbox: &busproto.InboxQuery{Session: e2eA, Agent: "claude", SentOnly: true}})
+							if err != nil || r.Inbox == nil {
+								return false
+							}
+							for _, m := range r.Inbox.Messages {
+								if m.ID == failedID {
+									return m.State == busproto.StateQueued &&
+										m.WakeOutcome == busproto.WakeOutcomeFailed &&
+										m.WakeReason == busproto.WakeReasonSocketUnavailable &&
+										m.WakeAt != nil
+								}
+							}
+							return false
 						})
 					}
 				})

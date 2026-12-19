@@ -966,7 +966,7 @@ func runInbox(ctx context.Context, c *busClient, a inboxArgs, w io.Writer, st bu
 	if resp.Inbox != nil {
 		for _, m := range resp.Inbox.Messages {
 			m.Sent, m.ExpiresAt = m.Sent.UTC(), m.ExpiresAt.UTC()
-			for _, t := range []**time.Time{&m.DeliveredAt, &m.ReadAt} {
+			for _, t := range []**time.Time{&m.DeliveredAt, &m.ReadAt, &m.WakeAt} {
 				if *t != nil {
 					u := (*t).UTC()
 					*t = &u
@@ -1087,6 +1087,24 @@ func writeInbox(w io.Writer, in inboxJSON, a inboxArgs, st busStyle) error {
 		}
 		if m.Direction == "sent" && m.State == busproto.StateUndelivered && m.Reason == busproto.ReasonSessionEnded {
 			e.WriteString("    delivery: " + sessionEndedDeliveryHint + "\n")
+		}
+		if m.Direction == "sent" && m.WakeRequested && m.WakeOutcome != "" {
+			switch m.WakeOutcome {
+			case busproto.WakeOutcomeFailed:
+				status := busproto.WakeOutcomeFailed
+				if m.WakeReason != "" {
+					status += " (" + format.Clean(m.WakeReason) + ")"
+				}
+				if m.State == busproto.StateQueued {
+					e.WriteString("    wake: " + status + "; message stays queued for hooks\n")
+				} else {
+					e.WriteString("    wake: " + status + "\n")
+				}
+			case busproto.WakeOutcomeSubmitted:
+				if m.State == busproto.StateQueued {
+					e.WriteString("    wake: submitted (waiting for hook delivery)\n")
+				}
+			}
 		}
 		if st.Budget > 0 && shown > 0 && b.Len()+e.Len() > st.Budget-300 {
 			break

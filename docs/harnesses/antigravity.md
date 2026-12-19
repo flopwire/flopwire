@@ -40,11 +40,14 @@ reads process file descriptors through `/proc`. An absent or ambiguous
 lock leaves the caller unidentified.
 
 The `PreInvocation` hook inserts pending messages as context before a
-model invocation. Ordinary sends wait for the next turn. An explicit `--wake` can start
+model invocation. `Stop` marks the turn idle even when background tasks or
+timers (`fullyIdle=false`) continue running, so waiting sessions remain
+idle and wakeable. Ordinary sends wait for the next turn. An explicit `--wake` can start
 a turn in your own idle session when the device agent can find it on its
 tmux server. Launch `agy` directly as the pane program (or use `exec agy`)
 with the alternate screen enabled. Flopwire matches the conversation lock
-to the pane PID, checks for an empty composer, types a fixed inbox notice,
+to the pane PID, checks for an empty composer (including panes displaying a
+recognized background task or subagent tray below the composer), types a fixed inbox notice,
 and checks the entire draft before submitting it. Drafts, dialogs, copy
 mode, synchronized panes and unrecognized layouts prevent submission. If
 the pane changes during typing, the notice can remain as an unsent draft.

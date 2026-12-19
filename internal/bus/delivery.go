@@ -483,6 +483,47 @@ const readBeforeSQL = `SELECT m.id FROM bus_messages m, unnest($1::text[], $4::t
 	WHERE m.id=r.id AND m.to_user=$2 AND m.state='read' AND m.to_session=r.session AND m.to_agent=r.agent AND ` + heldSession + `
 		AND NOT (m.id=ANY($6::text[]))`
 
+// WakeSQL records the recipient device's single native wake outcome on a
+// wake-requested message that the device holds.
+const WakeSQL = `UPDATE bus_messages m
+	SET wake_outcome=r.outcome, wake_reason=r.reason,
+		wake_at=LEAST($4::timestamptz, GREATEST(r.at, m.created_at))
+	FROM unnest($1::text[], $5::text[], $6::text[], $7::timestamptz[]) AS r(id, outcome, reason, at)
+	WHERE m.id=r.id AND m.to_user=$2 AND m.wake_requested AND m.wake_outcome='' AND ` + heldSession + `
+	RETURNING m.id`
+
+// wakeBeforeSQL: which of the reported message ids ($1; not $4) already
+// recorded a wake outcome on a wake-requested message that the device holds.
+const wakeBeforeSQL = `SELECT m.id FROM bus_messages m
+	WHERE m.id=ANY($1::text[]) AND m.to_user=$2 AND m.wake_requested AND m.wake_outcome<>'' AND ` + heldSession + `
+		AND NOT (m.id=ANY($4::text[]))`
+
+func validWakes(in []busproto.WakeReport) ([]busproto.WakeReport, error) {
+	var out []busproto.WakeReport
+	for _, r := range in {
+		if r.ID == "" || len(r.ID) > 64 || r.At.IsZero() {
+			return nil, badRequest("wakes: each report names a message id (at most 64 bytes), outcome and time")
+		}
+		switch r.Outcome {
+		case busproto.WakeOutcomeSubmitted:
+			if r.Reason != "" {
+				return nil, badRequest("wakes: submitted outcome must not include a reason")
+			}
+		case busproto.WakeOutcomeFailed:
+			if !busproto.ValidWakeReason(r.Reason) {
+				return nil, badRequest("wakes: failed outcome requires a valid reason code")
+			}
+		default:
+			return nil, badRequest("wakes: outcome must be %s or %s", busproto.WakeOutcomeSubmitted, busproto.WakeOutcomeFailed)
+		}
+		if slices.ContainsFunc(out, func(o busproto.WakeReport) bool { return o.ID == r.ID }) {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
 // validReads checks read receipts and keeps the earliest of each id.
 func validReads(in []busproto.ReadReceipt) ([]busproto.ReadReceipt, error) {
 	var out []busproto.ReadReceipt
@@ -525,8 +566,8 @@ const EndedSQL = `UPDATE bus_messages m SET state='undelivered',reason=$4
 // a no-op that reports it taken.
 func (s *Store) Ack(ctx context.Context, c busproto.Caller, req busproto.AckRequest) (busproto.AckResponse, error) {
 	out := busproto.AckResponse{Acked: []string{}, Rejected: []string{}, Read: []string{}, ReadRejected: []string{}}
-	if n := len(req.IDs) + len(req.Undelivered) + len(req.SessionEnded) + len(req.PushFailed) + len(req.Read) + len(req.Failures); n == 0 || n > busproto.MaxAck {
-		return out, badRequest("ids, undelivered, session_ended, push_failed, read and failures: 1 to %d entries", busproto.MaxAck)
+	if n := len(req.IDs) + len(req.Undelivered) + len(req.SessionEnded) + len(req.PushFailed) + len(req.Read) + len(req.Failures) + len(req.Wakes); n == 0 || n > busproto.MaxAck {
+		return out, badRequest("ids, undelivered, session_ended, push_failed, read, failures and wakes: 1 to %d entries", busproto.MaxAck)
 	}
 	for _, n := range req.Failures {
 		if n.ID == "" || len(n.ID) > 64 || n.Token == "" || len(n.Token) > 64 {
@@ -534,6 +575,10 @@ func (s *Store) Ack(ctx context.Context, c busproto.Caller, req busproto.AckRequ
 		}
 	}
 	reads, err := validReads(req.Read)
+	if err != nil {
+		return out, err
+	}
+	wakes, err := validWakes(req.Wakes)
 	if err != nil {
 		return out, err
 	}
@@ -624,6 +669,22 @@ func (s *Store) Ack(ctx context.Context, c busproto.Caller, req busproto.AckRequ
 				return err
 			}
 		}
+		if len(wakes) > 0 {
+			reported, wakeBefore, err := s.markWakes(ctx, tx, c, wakes, now)
+			if err != nil {
+				return err
+			}
+			for _, w := range wakes {
+				if slices.Contains(reported, w.ID) || slices.Contains(wakeBefore, w.ID) {
+					out.Wakes = append(out.Wakes, w.ID)
+				} else {
+					out.WakeRejected = append(out.WakeRejected, w.ID)
+				}
+			}
+			if err := audit(ctx, tx, c, now, "bus.wake", "bus_message", "", map[string]any{"reported": reported, "already": len(wakeBefore), "rejected": out.WakeRejected}); err != nil {
+				return err
+			}
+		}
 		if len(reads) == 0 {
 			return nil
 		}
@@ -647,6 +708,31 @@ func (s *Store) Ack(ctx context.Context, c busproto.Caller, req busproto.AckRequ
 		s.hub.notify(u)
 	}
 	return out, nil
+}
+
+// markWakes runs WakeSQL and wakeBeforeSQL over the wake reports: the ids it
+// recorded now, and those that already had an outcome.
+func (s *Store) markWakes(ctx context.Context, tx pgx.Tx, c busproto.Caller, wakes []busproto.WakeReport, now time.Time) (reported, before []string, err error) {
+	ids, outcomes, reasons, ats := make([]string, len(wakes)), make([]string, len(wakes)), make([]string, len(wakes)), make([]time.Time, len(wakes))
+	for i, w := range wakes {
+		ids[i], outcomes[i], reasons[i], ats[i] = w.ID, w.Outcome, w.Reason, w.At
+	}
+	rows, err := tx.Query(ctx, WakeSQL, ids, c.UserID, c.DeviceID, now, outcomes, reasons, ats)
+	if err != nil {
+		return nil, nil, err
+	}
+	if reported, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
+		return nil, nil, err
+	}
+	if reported == nil {
+		reported = []string{}
+	}
+	rows, err = tx.Query(ctx, wakeBeforeSQL, ids, c.UserID, c.DeviceID, reported)
+	if err != nil {
+		return nil, nil, err
+	}
+	before, err = pgx.CollectRows(rows, pgx.RowTo[string])
+	return reported, before, err
 }
 
 // markRead runs ReadSQL and readBeforeSQL over the receipts: the ids it
@@ -801,11 +887,11 @@ func (s *Store) Peers(ctx context.Context, c busproto.Caller, q busproto.PeersQu
 // optionally only sent ($3), in thread $4 (”), before the keyset
 // ($5 time, $6 id), newest first, $7 rows.
 const InboxSQL = `SELECT * FROM (
-	SELECT ` + envCols + `,'received' AS direction,m.state,m.reason,m.delivered_at,m.read_at,m.attempts,m.last_at FROM ` + envFrom + `
+	SELECT ` + envCols + `,'received' AS direction,m.state,m.reason,m.delivered_at,m.read_at,m.attempts,m.last_at,m.wake_outcome,m.wake_reason,m.wake_at FROM ` + envFrom + `
 	WHERE m.to_session=$1 AND m.to_user=$2 AND m.state NOT IN ('held','refused') AND NOT $3
 		AND (m.state<>'expired' OR m.sender='own' OR EXISTS(SELECT 1 FROM bus_accepts a WHERE a.recipient_user=$2 AND a.sender_user=m.from_user))
 	UNION ALL
-	SELECT ` + envCols + `,'sent',m.state,m.reason,m.delivered_at,m.read_at,m.attempts,m.last_at FROM ` + envFrom + `
+	SELECT ` + envCols + `,'sent',m.state,m.reason,m.delivered_at,m.read_at,m.attempts,m.last_at,m.wake_outcome,m.wake_reason,m.wake_at FROM ` + envFrom + `
 	WHERE m.from_session=$1 AND m.from_user=$2) x
 	WHERE ($4='' OR thread_id=$4) AND ($5::timestamptz IS NULL OR (created_at,id)<($5,$6))
 	ORDER BY created_at DESC,id DESC LIMIT $7`
@@ -847,7 +933,7 @@ func (s *Store) Inbox(ctx context.Context, c busproto.Caller, q busproto.InboxQu
 		var it busproto.InboxItem
 		var state string
 		var attempts int
-		e, err := scanEnvelope(r, &it.Direction, &state, &it.Reason, &it.DeliveredAt, &it.ReadAt, &attempts, &it.LastAt)
+		e, err := scanEnvelope(r, &it.Direction, &state, &it.Reason, &it.DeliveredAt, &it.ReadAt, &attempts, &it.LastAt, &it.WakeOutcome, &it.WakeReason, &it.WakeAt)
 		it.Envelope, it.State = e, busproto.State(state)
 		if attempts > 1 {
 			it.Attempts = attempts

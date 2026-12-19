@@ -202,6 +202,44 @@ const (
 	ReasonPushFailed = "push_failed"
 )
 
+// Wake outcomes reported by the recipient device after attempting native input.
+const (
+	WakeOutcomeSubmitted = "submitted"
+	WakeOutcomeFailed    = "failed"
+)
+
+// Structured, content-free wake failure reason codes.
+const (
+	WakeReasonSessionBusy       = "session_busy"
+	WakeReasonLockNotHeld       = "lock_not_held"
+	WakeReasonPaneNotFound      = "pane_not_found"
+	WakeReasonComposerNotReady  = "composer_not_ready"
+	WakeReasonPaneChanged       = "pane_changed"
+	WakeReasonSessionEnded      = "session_ended"
+	WakeReasonSocketUnavailable = "socket_unavailable"
+	WakeReasonCommandFailed     = "command_failed"
+	WakeReasonUnsupported       = "unsupported"
+	WakeReasonFailed            = "failed"
+)
+
+// ValidWakeReason reports whether s is a safe lowercase identifier for a wake
+// failure reason code (1..48 bytes, [a-z][a-z0-9_]*).
+func ValidWakeReason(s string) bool {
+	if len(s) == 0 || len(s) > 48 {
+		return false
+	}
+	if s[0] < 'a' || s[0] > 'z' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
 // Sender is own when both sessions belong to one person, else teammate (B4).
 const (
 	SenderOwn      = "own"
@@ -492,6 +530,16 @@ type AckRequest struct {
 	SessionEnded []string      `json:"session_ended,omitempty"`
 	PushFailed   []string      `json:"push_failed,omitempty"`
 	Read         []ReadReceipt `json:"read,omitempty"`
+	Wakes        []WakeReport  `json:"wakes,omitempty"`
+}
+
+// WakeReport carries the outcome of a device's single native wake attempt.
+// Reason holds a safe structured code when Outcome is WakeOutcomeFailed.
+type WakeReport struct {
+	ID      string    `json:"id"`
+	Outcome string    `json:"outcome"`
+	Reason  string    `json:"reason,omitempty"`
+	At      time.Time `json:"at"`
 }
 
 // ReadReceipt says that a delivered message's text entered its recipient
@@ -520,6 +568,8 @@ type AckResponse struct {
 	Rejected        []string `json:"rejected"`
 	Read            []string `json:"read"`
 	ReadRejected    []string `json:"read_rejected"`
+	Wakes           []string `json:"wakes,omitempty"`
+	WakeRejected    []string `json:"wake_rejected,omitempty"`
 }
 
 // Peer is one live session, the row `flopwire peers` prints.
@@ -594,8 +644,11 @@ type InboxItem struct {
 	// Attempts, on a refused send, counts the refusals with its reason
 	// from the session within the hour after it (the server keeps one row
 	// for them); LastAt is the latest. Unset for a single attempt.
-	Attempts int        `json:"attempts,omitempty"`
-	LastAt   *time.Time `json:"last_at,omitempty"`
+	Attempts    int        `json:"attempts,omitempty"`
+	LastAt      *time.Time `json:"last_at,omitempty"`
+	WakeOutcome string     `json:"wake_outcome,omitempty"`
+	WakeReason  string     `json:"wake_reason,omitempty"`
+	WakeAt      *time.Time `json:"wake_at,omitempty"`
 }
 
 // InboxResponse is one page, newest first. Next, when set, is the before
