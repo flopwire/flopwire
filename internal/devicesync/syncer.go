@@ -584,6 +584,7 @@ func (op *syncOperation) captureOwnedWithCommit(ctx context.Context, scope *spoo
 	// An append can arrive before the index advances its bound. Capping the
 	// identity first makes that growth look like a same-size ctime change,
 	// which incorrectly starts a replacement generation.
+	rawID := id
 	if ex == nil && upTo >= 0 && id.Size > upTo {
 		id.Size = upTo
 	}
@@ -613,6 +614,12 @@ func (op *syncOperation) captureOwnedWithCommit(ctx context.Context, scope *spoo
 	case transcript.Unchanged:
 		if ex != nil {
 			if err := s.keepExportOwned(ctx, scope, src, cur, ex); err != nil {
+				return err
+			}
+		} else if change.Verified && src.Watermark != nil && rawID.Size == src.Watermark.Identity.Size {
+			wm := *src.Watermark
+			wm.Identity, wm.SampledAt = rawID, now.UnixNano()
+			if err := scope.setWatermark(ctx, src, &wm); err != nil {
 				return err
 			}
 		}
@@ -769,7 +776,11 @@ func (op *syncOperation) captureOwnedWithCommit(ctx context.Context, scope *spoo
 	if ex != nil {
 		wm, exportState = ex.watermark(), ex.state
 	} else {
-		w, err := transcript.NewWatermark(r, id, now, transcript.Cursor{Offset: end})
+		var prevWM *transcript.Watermark
+		if change.Decision == transcript.Append {
+			prevWM = src.Watermark
+		}
+		w, err := transcript.ExtendWatermark(prevWM, r, id, now, transcript.Cursor{Offset: end})
 		if err != nil {
 			return err
 		}

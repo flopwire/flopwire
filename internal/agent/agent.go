@@ -278,6 +278,7 @@ type Agent struct {
 	placeWriteMu          sync.Mutex   // orders placement memory and durable writes together
 	cfg                   Config
 	coworkMu              sync.Mutex
+	coworkInitialized     bool // guarded by coworkMu
 	desktopCodeResult     desktopcode.Result
 	desktopCodeError      string
 	desktopCodeParser     transcript.Parser

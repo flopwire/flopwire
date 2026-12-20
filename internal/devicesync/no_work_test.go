@@ -7,6 +7,7 @@ import (
 
 	"github.com/flopwire/flopwire/internal/fsprobe"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -205,5 +206,100 @@ func TestSchedulerSettledFilesDoNoCaptureWork(t *testing.T) {
 	}
 	if _, err := sc.syncJobTurn(ctx, &job{spec: specs[0]}, -1, false, authorize); err == nil || authorizations != 1 {
 		t.Fatalf("rewrite: err=%v authorizations=%d", err, authorizations)
+	}
+}
+
+func TestMetadataOnlyTouchDoesNotStartNewGeneration(t *testing.T) {
+	now := time.Now().Add(time.Hour)
+	e := newEnv(t, Config{Now: func() time.Time { return now }, SealAfter: time.Minute}, 1<<20)
+	ctx := context.Background()
+	var lines []string
+	for i := range 2000 {
+		lines = append(lines, fmt.Sprintf(`{"n":%d,"pad":"%s"}`, i, strings.Repeat("m", 55)))
+	}
+	body := []byte(strings.Join(lines, "\n") + "\n")
+	sp := e.spec("touch.jsonl", transcript.StorageJSONLAppend)
+	if err := os.WriteFile(sp.Path, body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Backdate past the idle/racy windows so the first sync settles cleanly.
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(sp.Path, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.sy.Sync(ctx, sp); err != nil {
+		t.Fatal(err)
+	}
+	srcBefore, err := e.store.source(ctx, sp.Path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gBefore, err := e.store.gen(ctx, srcBefore.ID, srcBefore.Gen)
+	if err != nil || gBefore == nil || gBefore.Tail.Size != 0 {
+		t.Fatalf("expected sealed initial generation: gen=%+v err=%v", gBefore, err)
+	}
+	if srcBefore.Gen != 0 || srcBefore.Watermark == nil || len(srcBefore.Watermark.HashState) == 0 {
+		t.Fatalf("unexpected initial source: gen=%d wm=%+v", srcBefore.Gen, srcBefore.Watermark)
+	}
+	flushesBefore := e.flushes()
+
+	// Simulate metadata-only touch (chmod + chtimes): updates ctime without changing bytes.
+	time.Sleep(30 * time.Millisecond)
+	if err := os.Chmod(sp.Path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(sp.Path, past, past); err != nil {
+		t.Fatal(err)
+	}
+	afterID, err := transcript.StatIdentity(sp.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterID.CTime == srcBefore.Watermark.Identity.CTime {
+		t.Skip("filesystem did not advance ctime on chmod/chtimes")
+	}
+
+	now = time.Now().Add(2 * time.Hour)
+	if err := e.sy.Sync(ctx, sp); err != nil {
+		t.Fatal(err)
+	}
+	srcAfter, err := e.store.source(ctx, sp.Path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if srcAfter.Gen != 0 {
+		t.Fatalf("metadata-only touch created generation %d, want 0", srcAfter.Gen)
+	}
+	if e.flushes() != flushesBefore {
+		t.Fatalf("metadata-only touch uploaded %d flushes, want 0", e.flushes()-flushesBefore)
+	}
+	if srcAfter.Watermark == nil || srcAfter.Watermark.Identity.CTime != afterID.CTime {
+		t.Fatalf("watermark ctime not refreshed: got %v want %v", srcAfter.Watermark, afterID.CTime)
+	}
+	if !e.sy.noWork(ctx, sp, int64(len(body))) {
+		t.Fatal("expected noWork=true after metadata-only touch refreshed watermark past RacyWindow")
+	}
+
+	// Real same-size middle-of-file edit must still start a new generation.
+	time.Sleep(30 * time.Millisecond)
+	mutated := append([]byte(nil), body...)
+	mutated[len(mutated)/2] ^= 1
+	if err := os.WriteFile(sp.Path, mutated, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(sp.Path, past, past); err != nil {
+		t.Fatal(err)
+	}
+	now = time.Now().Add(3 * time.Hour)
+	if err := e.sy.Sync(ctx, sp); err != nil {
+		t.Fatal(err)
+	}
+	srcEdited, err := e.store.source(ctx, sp.Path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if srcEdited.Gen != 1 {
+		t.Fatalf("same-size byte edit stayed at gen %d, want 1", srcEdited.Gen)
 	}
 }

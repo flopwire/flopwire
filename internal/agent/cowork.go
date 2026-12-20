@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/flopwire/flopwire/internal/localindex"
@@ -10,6 +11,7 @@ import (
 	"github.com/flopwire/flopwire/internal/transcript"
 	"github.com/flopwire/flopwire/internal/transcript/claude"
 	"github.com/flopwire/flopwire/internal/transcript/cowork"
+	"github.com/flopwire/flopwire/internal/transcript/desktopcode"
 )
 
 // refreshCowork runs before files reach the worker pool. Host locations are
@@ -21,12 +23,291 @@ func (a *Agent) refreshCowork(ctx context.Context) {
 	waitDone := a.work.refreshLockWait.Begin()
 	a.coworkMu.Lock()
 	defer a.coworkMu.Unlock()
+	if a.coworkInitialized && a.refreshCoworkUnchanged(ctx) {
+		waitDone.End()
+		defer a.work.refresh.Begin().End()
+		return
+	}
 	a.captureScopeMu.Lock()
 	defer a.captureScopeMu.Unlock()
 	waitDone.End()
 	defer a.work.refresh.Begin().End()
 	a.refreshDesktopCodeLocked(ctx)
 	a.refreshCoworkLocked(ctx)
+	a.coworkInitialized = true
+}
+
+// refreshCoworkUnchanged performs read-only discovery while holding only
+// coworkMu. When desktop metadata, historical facts, child scope, and stored
+// placements match the published snapshot, callers skip captureScopeMu.Lock().
+// Any error, pending state, or difference returns false so refreshCowork takes
+// the exclusive gate and re-discovers fresh.
+func (a *Agent) refreshCoworkUnchanged(ctx context.Context) bool {
+	a.mu.Lock()
+	hasPending := a.coworkError != "" || a.desktopCodeError != "" || a.coworkHistoryReadErr != nil ||
+		len(a.coworkPendingUnknown) > 0 || len(a.coworkHistoryFailures) > 0
+	prevDC := a.desktopCodeResult
+	prevCowork := a.coworkResult
+	prevFamilies := a.coworkFamilies
+	a.mu.Unlock()
+	if hasPending {
+		return false
+	}
+	dc, dcErr := desktopcode.Discover(a.cfg.DesktopCodeRoot, a.cfg.ClaudeProjects)
+	if dcErr != nil || !desktopCodeResultEqual(dc, prevDC) {
+		return false
+	}
+	facts, historyErr := a.store.CoworkHistoricalUnknownFacts(ctx)
+	if historyErr != nil {
+		return false
+	}
+	r, rErr := cowork.Discover(a.cfg.CoworkRoot)
+	if rErr != nil || !coworkResultEqual(r, prevCowork) {
+		return false
+	}
+	scopes := append([]cowork.Link(nil), r.IdentityLinks...)
+	codeScopes, codeRoots := a.desktopCodeCoworkScopes(r)
+	scopes = append(scopes, codeScopes...)
+	historicalFacts := make(map[string]bool, len(facts))
+	for _, session := range facts {
+		historicalFacts[session] = true
+		old, ok := a.storedPlace(placeKey{transcript.AgentClaude, session})
+		if !ok || old.how != localindex.PlacedByCoworkUnknown {
+			return false
+		}
+		scopes = append(scopes, cowork.Link{NativeSessionID: session, CLISessionID: session})
+	}
+	a.mu.Lock()
+	for key, p := range a.places {
+		if key.agent == transcript.AgentClaude && p.how == localindex.PlacedByCoworkUnknown && !historicalFacts[key.session] {
+			historicalFacts[key.session] = true
+			scopes = append(scopes, cowork.Link{NativeSessionID: key.session, CLISessionID: key.session})
+		}
+	}
+	a.mu.Unlock()
+	groups := map[string]map[string]bool{}
+	addMember := func(root, session string) {
+		if groups[root] == nil {
+			groups[root] = map[string]bool{}
+		}
+		groups[root][session] = true
+	}
+	for _, link := range r.IdentityLinks {
+		addMember(link.NativeSessionID, link.NativeSessionID)
+	}
+	for _, link := range codeScopes {
+		addMember(link.NativeSessionID, link.NativeSessionID)
+	}
+	a.desktopCodeCoworkFamilies(groups)
+	for session := range historicalFacts {
+		addMember(session, session)
+	}
+	for _, entry := range r.Sessions {
+		s, link := entry.Session, entry.Link
+		scopes = append(scopes, link)
+		addMember(s.SessionID, s.SessionID)
+		for _, sa := range s.Subagents {
+			child := link
+			child.NativeSessionID = "agent-" + sa.AgentID
+			scopes = append(scopes, child)
+			addMember(s.SessionID, child.NativeSessionID)
+		}
+	}
+	capturedChildren := map[string]bool{}
+	parents := map[string]cowork.Link{}
+	for _, link := range scopes {
+		if link.NativeSessionID == link.CLISessionID {
+			parents[link.NativeSessionID] = link
+		}
+	}
+	if len(parents) > 0 {
+		parentIDs := make([]string, 0, len(parents))
+		for parent := range parents {
+			parentIDs = append(parentIDs, parent)
+		}
+		cliSessions, cliErr := claude.DiscoverChildrenForParents(a.cfg.ClaudeProjects, parentIDs)
+		if cliErr != nil {
+			return false
+		}
+		for _, session := range cliSessions {
+			link := parents[session.SessionID]
+			for _, sa := range session.Subagents {
+				child := link
+				child.NativeSessionID = claude.SubagentSessionID(sa.AgentID)
+				scopes = append(scopes, child)
+				addMember(session.SessionID, child.NativeSessionID)
+			}
+		}
+	}
+	parentRoots := make(map[string][]string, len(parents))
+	for root, link := range parents {
+		parentRoots[root] = append([]string{a.cfg.ClaudeProjects, link.ProjectsRoot}, codeRoots[root]...)
+	}
+	childrenDone := a.work.capturedChildren.Begin()
+	childrenByParent, err := a.store.CapturedClaudeChildrenForParents(ctx, parentRoots)
+	childrenDone.End()
+	if err != nil {
+		return false
+	}
+	for root, link := range parents {
+		for _, childID := range childrenByParent[root] {
+			addMember(root, childID)
+			child := link
+			child.NativeSessionID = childID
+			scopes = append(scopes, child)
+			capturedChildren[childID] = true
+		}
+	}
+	if !coworkFamiliesEqual(groups, prevFamilies) {
+		return false
+	}
+	checked := map[string]bool{}
+	for _, members := range groups {
+		for session := range members {
+			if checked[session] {
+				continue
+			}
+			checked[session] = true
+			old, ok := a.storedPlace(placeKey{transcript.AgentClaude, session})
+			if !ok || !localindex.IsCoworkPlacement(old.how) {
+				return false
+			}
+			if (historicalFacts[session] || capturedChildren[session]) && old.how != localindex.PlacedByCoworkUnknown {
+				return false
+			}
+		}
+	}
+	for _, link := range scopes {
+		key := placeKey{transcript.AgentClaude, link.NativeSessionID}
+		p, existed := a.storedPlace(key)
+		if !existed || !localindex.IsCoworkPlacement(p.how) {
+			return false
+		}
+		if (historicalFacts[link.NativeSessionID] || capturedChildren[link.NativeSessionID]) && p.how != localindex.PlacedByCoworkUnknown {
+			return false
+		}
+		paths := coworkHostPaths(link)
+		if len(paths) > 0 {
+			have := map[string]bool{p.pl.Cwd: true}
+			for _, q := range decodeOthers(p.others) {
+				have[q.Cwd] = true
+			}
+			for _, path := range paths {
+				if !have[path] {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func coworkResultEqual(a, b cowork.Result) bool {
+	if a.MetadataOnly != b.MetadataOnly || a.Unavailable != b.Unavailable || a.Excluded != b.Excluded {
+		return false
+	}
+	if !slices.Equal(a.WatchDirs, b.WatchDirs) || len(a.IdentityLinks) != len(b.IdentityLinks) || len(a.Sessions) != len(b.Sessions) {
+		return false
+	}
+	for i := range a.IdentityLinks {
+		if !coworkLinkEqual(a.IdentityLinks[i], b.IdentityLinks[i]) {
+			return false
+		}
+	}
+	for i := range a.Sessions {
+		if !coworkLinkEqual(a.Sessions[i].Link, b.Sessions[i].Link) || !claudeSessionEqual(a.Sessions[i].Session, b.Sessions[i].Session) {
+			return false
+		}
+	}
+	return true
+}
+
+func coworkLinkEqual(a, b cowork.Link) bool {
+	return a.NativeSessionID == b.NativeSessionID &&
+		a.ProjectDir == b.ProjectDir &&
+		a.SessionID == b.SessionID &&
+		a.CLISessionID == b.CLISessionID &&
+		a.MetadataPath == b.MetadataPath &&
+		a.ProjectsRoot == b.ProjectsRoot &&
+		a.Mapping.Known() == b.Mapping.Known() &&
+		a.Mapping.Reason() == b.Mapping.Reason() &&
+		slices.Equal(a.Mapping.HostPaths(), b.Mapping.HostPaths())
+}
+
+func desktopCodeResultEqual(a, b desktopcode.Result) bool {
+	if a.NormalRootState != b.NormalRootState ||
+		a.MetadataOnly != b.MetadataOnly ||
+		a.Unavailable != b.Unavailable ||
+		a.OutOfScope != b.OutOfScope ||
+		a.UnreadableMetadata != b.UnreadableMetadata ||
+		a.Excluded != b.Excluded {
+		return false
+	}
+	if !slices.Equal(a.WatchDirs, b.WatchDirs) ||
+		len(a.CoworkOriginAliases) != len(b.CoworkOriginAliases) ||
+		len(a.IdentityLinks) != len(b.IdentityLinks) ||
+		len(a.Sessions) != len(b.Sessions) {
+		return false
+	}
+	for i := range a.CoworkOriginAliases {
+		x, y := a.CoworkOriginAliases[i], b.CoworkOriginAliases[i]
+		if x.SessionID != y.SessionID ||
+			x.MetadataPath != y.MetadataPath ||
+			x.ImportedFrom != y.ImportedFrom ||
+			x.NormalTranscripts != y.NormalTranscripts ||
+			!slices.Equal(x.CLISessionIDs, y.CLISessionIDs) {
+			return false
+		}
+	}
+	for i := range a.IdentityLinks {
+		if !desktopCodeLinkEqual(a.IdentityLinks[i], b.IdentityLinks[i]) {
+			return false
+		}
+	}
+	for i := range a.Sessions {
+		if !desktopCodeLinkEqual(a.Sessions[i].Link, b.Sessions[i].Link) || !claudeSessionEqual(a.Sessions[i].Session, b.Sessions[i].Session) {
+			return false
+		}
+	}
+	return true
+}
+
+func desktopCodeLinkEqual(a, b desktopcode.Link) bool {
+	return a.SessionID == b.SessionID &&
+		a.MetadataPath == b.MetadataPath &&
+		a.ProjectsRoot == b.ProjectsRoot &&
+		a.NormalTranscripts == b.NormalTranscripts &&
+		a.ScopedTranscripts == b.ScopedTranscripts &&
+		slices.Equal(a.CLISessionIDs, b.CLISessionIDs)
+}
+
+func claudeSessionEqual(a, b *claude.Session) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.SessionID == b.SessionID &&
+		a.ProjectDir == b.ProjectDir &&
+		a.Transcript == b.Transcript &&
+		slices.Equal(a.Subagents, b.Subagents) &&
+		slices.Equal(a.Companions, b.Companions)
+}
+
+func coworkFamiliesEqual(a, b map[string]map[string]bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for root, ma := range a {
+		mb, ok := b[root]
+		if !ok || len(ma) != len(mb) {
+			return false
+		}
+		for s := range ma {
+			if !mb[s] {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (a *Agent) refreshCoworkLocked(ctx context.Context) {

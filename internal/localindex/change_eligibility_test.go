@@ -170,7 +170,7 @@ func TestChangeSchema14UpgradePreservesRetainedRows(t *testing.T) {
 	rows.Close()
 	// Build a true old-schema file and stale projection, as produced by issue330.
 	if err := s.write(ctx, func(w *writeTx) error {
-		for _, q := range []string{`DROP INDEX messages_change_results`, `ALTER TABLE messages DROP COLUMN change_result_eligible`, `UPDATE messages SET line_no=99 WHERE kind='tool_call'`, `PRAGMA user_version=14`} {
+		for _, q := range []string{`DROP INDEX messages_change_results`, `ALTER TABLE messages DROP COLUMN change_result_eligible`, `ALTER TABLE sources DROP COLUMN wm_content_hash`, `ALTER TABLE sources DROP COLUMN wm_hash_state`, `UPDATE messages SET line_no=99 WHERE kind='tool_call'`, `PRAGMA user_version=14`} {
 			if _, err := w.exec(q); err != nil {
 				return err
 			}

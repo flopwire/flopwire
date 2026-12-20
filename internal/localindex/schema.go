@@ -28,7 +28,8 @@ import (
 // Placements are carried across a rebuild (carryPlacements): a session
 // whose worktree is gone cannot be placed again from its transcript.
 // 14: retained commit evidence. 15: conservative result eligibility.
-const schemaVersion = 15
+// 16: sources.wm_content_hash and sources.wm_hash_state.
+const schemaVersion = 16
 
 // Column types follow spec §4 with SQLite equivalents: integer row ids
 // (FTS5 keys on the integer rowid), times as unix milliseconds, booleans as
@@ -57,6 +58,8 @@ CREATE TABLE sources (
   wm_head_hash   BLOB,
   wm_anchor_len  INTEGER,
   wm_anchor_hash BLOB,
+  wm_content_hash BLOB,
+  wm_hash_state   BLOB,
   extraction_report TEXT,                     -- scoped extraction checkpoint JSON
   cursor_state   BLOB,                        -- opaque parser cursor state
   UNIQUE (device_id, path, file_id)
@@ -250,7 +253,7 @@ func migrate(db *sql.DB, want Details, mode string, force bool) (got Details, re
 	if err := db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
 		return Details{}, false, err
 	}
-	if (v == 13 || v == 14) && !force {
+	if (v == 13 || v == 14 || v == 15) && !force {
 		var have string
 		if err := db.QueryRow(`SELECT (SELECT value FROM meta WHERE key='tok_detail'),(SELECT value FROM meta WHERE key='tri_detail'),(SELECT CAST(value AS INTEGER) FROM meta WHERE key='tri_parts'),(SELECT value FROM meta WHERE key='mode')`).Scan(&got.Tok, &got.Tri, &got.TriParts, &have); err != nil {
 			return Details{}, false, err
@@ -261,45 +264,53 @@ func migrate(db *sql.DB, want Details, mode string, force bool) (got Details, re
 				return Details{}, false, err
 			}
 			defer tx.Rollback()
-			if _, err = tx.Exec(`ALTER TABLE messages ADD COLUMN change_result_eligible INTEGER`); err != nil {
-				return Details{}, false, err
-			}
-			if _, err = tx.Exec(`CREATE INDEX messages_change_results ON messages (conversation_id) WHERE kind='tool_result' AND superseded=0 AND on_active_path IS NOT 0 AND change_result_eligible IS NOT 0`); err != nil {
-				return Details{}, false, err
-			}
-			if v == 13 {
-				if err = createChangeSchema(tx); err != nil {
+			if v == 13 || v == 14 {
+				if _, err = tx.Exec(`ALTER TABLE messages ADD COLUMN change_result_eligible INTEGER`); err != nil {
 					return Details{}, false, err
 				}
-			}
-			// Replay retained rows once on upgrade to repair stale projections
-			// produced by the former hash-only invalidation. Replay classifies
-			// NULL eligibility from the stored text it already decodes.
-			if mode == ModeFull {
-				rows, err := tx.Query(`SELECT id FROM conversations ORDER BY id`)
-				if err != nil {
+				if _, err = tx.Exec(`CREATE INDEX messages_change_results ON messages (conversation_id) WHERE kind='tool_result' AND superseded=0 AND on_active_path IS NOT 0 AND change_result_eligible IS NOT 0`); err != nil {
 					return Details{}, false, err
 				}
-				var ids []int64
-				for rows.Next() {
-					var id int64
-					if err := rows.Scan(&id); err != nil {
-						rows.Close()
-						return Details{}, false, err
-					}
-					ids = append(ids, id)
-				}
-				rows.Close()
-				if err := rows.Err(); err != nil {
-					return Details{}, false, err
-				}
-				w := &writeTx{s: &Store{}, tx: tx, ctx: context.Background()}
-				defer w.closeStmts()
-				for _, id := range ids {
-					if err := w.refreshChangeEvents(id); err != nil {
+				if v == 13 {
+					if err = createChangeSchema(tx); err != nil {
 						return Details{}, false, err
 					}
 				}
+				// Replay retained rows once on upgrade to repair stale projections
+				// produced by the former hash-only invalidation. Replay classifies
+				// NULL eligibility from the stored text it already decodes.
+				if mode == ModeFull {
+					rows, err := tx.Query(`SELECT id FROM conversations ORDER BY id`)
+					if err != nil {
+						return Details{}, false, err
+					}
+					var ids []int64
+					for rows.Next() {
+						var id int64
+						if err := rows.Scan(&id); err != nil {
+							rows.Close()
+							return Details{}, false, err
+						}
+						ids = append(ids, id)
+					}
+					rows.Close()
+					if err := rows.Err(); err != nil {
+						return Details{}, false, err
+					}
+					w := &writeTx{s: &Store{}, tx: tx, ctx: context.Background()}
+					defer w.closeStmts()
+					for _, id := range ids {
+						if err := w.refreshChangeEvents(id); err != nil {
+							return Details{}, false, err
+						}
+					}
+				}
+			}
+			if _, err = tx.Exec(`ALTER TABLE sources ADD COLUMN wm_content_hash BLOB`); err != nil {
+				return Details{}, false, err
+			}
+			if _, err = tx.Exec(`ALTER TABLE sources ADD COLUMN wm_hash_state BLOB`); err != nil {
+				return Details{}, false, err
 			}
 			if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion)); err != nil {
 				return Details{}, false, err

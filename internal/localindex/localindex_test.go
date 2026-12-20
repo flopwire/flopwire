@@ -532,6 +532,8 @@ func TestWatermarkAndReopen(t *testing.T) {
 	wm := transcript.Watermark{Identity: transcript.Identity{ID: transcript.FileID{Dev: 1, Ino: 42}, Size: 900, CTime: 77},
 		SampledAt: 88, Offset: 800, LineNo: 8, HeadLen: 800, AnchorLen: 800}
 	wm.HeadHash[0], wm.AnchorSum[31] = 1, 2
+	wm.ContentHash[0], wm.ContentHash[31] = 3, 4
+	wm.HashState = []byte("hash-state")
 	apply(t, s, Batch{SourceID: src.ID, NewGeneration: &transcript.Generation{Generation: 1, Size: 900}, Watermark: &wm, CursorState: []byte("state"),
 		Messages: []*transcript.Message{msg("w", "a", 0, transcript.KindUser, "hi there")}})
 	s.Close()
@@ -548,7 +550,7 @@ func TestWatermarkAndReopen(t *testing.T) {
 	if err != nil || len(got) != 1 {
 		t.Fatalf("sources: %v %v", got, err)
 	}
-	if got[0].Watermark == nil || *got[0].Watermark != wm || string(got[0].CursorState) != "state" || got[0].Generation != 1 || got[0].Source.FileID != (transcript.FileID{Dev: 1, Ino: 42}) {
+	if got[0].Watermark == nil || !got[0].Watermark.Equal(wm) || string(got[0].CursorState) != "state" || got[0].Generation != 1 || got[0].Source.FileID != (transcript.FileID{Dev: 1, Ino: 42}) {
 		t.Fatalf("watermark round trip: %+v", got[0])
 	}
 	if err := s.UpsertCompanion(ctx, Companion{SessionID: "w", Agent: transcript.AgentClaude, SourceID: src.ID, Path: "/h/w/tool-results/x.txt", Kind: "tool_result", Size: 5, MessageNativeID: "a"}); err != nil {
@@ -718,5 +720,78 @@ func TestSinkSupersedeSession(t *testing.T) {
 	st, err := s.Source(ctx, src.ID)
 	if err != nil || st.Watermark == nil || st.Watermark.Offset != 7 {
 		t.Fatalf("watermark %+v %v", st.Watermark, err)
+	}
+}
+
+func TestMigrateV15ToV16PreservesRowsAndWatermarks(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "index.db")
+	s, err := Open(path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := source(t, s, transcript.AgentClaude, "/h/v15.jsonl")
+	wm := transcript.Watermark{
+		Identity:  transcript.Identity{ID: transcript.FileID{Dev: 1, Ino: 9}, Size: 500, CTime: 10},
+		SampledAt: 20, Offset: 500, LineNo: 5, HeadLen: 500, AnchorLen: 500,
+	}
+	wm.HeadHash[0], wm.AnchorSum[31] = 7, 9
+	apply(t, s, Batch{
+		SourceID:      src.ID,
+		NewGeneration: &transcript.Generation{Generation: 1, Size: 500},
+		Watermark:     &wm,
+		CursorState:   []byte("cur"),
+		Messages:      []*transcript.Message{msg("v15", "m1", 0, transcript.KindUser, "retained across v16")},
+	})
+	var indexIDBefore string
+	if err := s.DB().QueryRow(`SELECT value FROM meta WHERE key='index_id'`).Scan(&indexIDBefore); err != nil {
+		t.Fatal(err)
+	}
+	// Downgrade to a real v15 schema (without wm_content_hash / wm_hash_state).
+	if err := s.write(ctx, func(w *writeTx) error {
+		for _, q := range []string{
+			`ALTER TABLE sources DROP COLUMN wm_content_hash`,
+			`ALTER TABLE sources DROP COLUMN wm_hash_state`,
+			`PRAGMA user_version = 15`,
+		} {
+			if _, err := w.exec(q); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err = Open(path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var version int
+	var indexIDAfter string
+	if err := s.DB().QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("version=%d err=%v, want %d", version, err, schemaVersion)
+	}
+	if err := s.DB().QueryRow(`SELECT value FROM meta WHERE key='index_id'`).Scan(&indexIDAfter); err != nil || indexIDAfter != indexIDBefore {
+		t.Fatalf("index rebuilt during v15->v16 migration: before=%q after=%q err=%v", indexIDBefore, indexIDAfter, err)
+	}
+	eq(t, "retained message", searchIDs(t, s, "retained", SearchOptions{}), []string{"m1"})
+	st, err := s.Source(ctx, src.ID)
+	if err != nil || st.Watermark == nil || !st.Watermark.Equal(wm) {
+		t.Fatalf("legacy watermark not preserved: %+v err=%v", st.Watermark, err)
+	}
+
+	// Verify new ContentHash and HashState round-trip.
+	wm.ContentHash[0], wm.ContentHash[31] = 0xAA, 0xBB
+	wm.HashState = []byte("sha256-binary-state")
+	if err := s.SaveWatermark(ctx, src.ID, wm, []byte("cur2")); err != nil {
+		t.Fatal(err)
+	}
+	st, err = s.Source(ctx, src.ID)
+	if err != nil || st.Watermark == nil || !st.Watermark.Equal(wm) {
+		t.Fatalf("content hash watermark round trip failed: %+v err=%v", st.Watermark, err)
 	}
 }

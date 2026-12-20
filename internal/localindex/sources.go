@@ -121,13 +121,13 @@ func sourcesWith(ctx context.Context, q dbtx, cols, where string, args ...any) (
 
 const sourceCols = `SELECT id, agent, path, file_id, session_key, storage_kind, parser, generation,
 	wm_dev, wm_ino, wm_size, wm_ctime, wm_sampled_at, wm_offset, wm_line_no,
-	wm_head_len, wm_head_hash, wm_anchor_len, wm_anchor_hash, cursor_state, extraction_report FROM sources `
+	wm_head_len, wm_head_hash, wm_anchor_len, wm_anchor_hash, wm_content_hash, wm_hash_state, cursor_state, extraction_report FROM sources `
 
 // sourceColsNoState is sourceCols without the cursor state, which can be
 // large (Codex keeps its seen-message set there).
 const sourceColsNoState = `SELECT id, agent, path, file_id, session_key, storage_kind, parser, generation,
 	wm_dev, wm_ino, wm_size, wm_ctime, wm_sampled_at, wm_offset, wm_line_no,
-	wm_head_len, wm_head_hash, wm_anchor_len, wm_anchor_hash, NULL, extraction_report FROM sources `
+	wm_head_len, wm_head_hash, wm_anchor_len, wm_anchor_hash, NULL, NULL, NULL, extraction_report FROM sources `
 
 func loadSource(ctx context.Context, q dbtx, where string, args ...any) (SourceState, error) {
 	return scanSource(q.QueryRowContext(ctx, sourceCols+where, args...))
@@ -142,10 +142,11 @@ func scanSource(sc interface{ Scan(...any) error }) (SourceState, error) {
 		dev, ino, size, ctime, sampled sql.NullInt64
 		off, line, headLen, anchorLen  sql.NullInt64
 		headHash, anchorHash           []byte
+		contentHash, hashState         []byte
 	)
 	err := sc.Scan(
 		&st.ID, &agent, &st.Source.Path, &fileID, &sessionKey, &kind, &st.Source.Parser, &st.Generation,
-		&dev, &ino, &size, &ctime, &sampled, &off, &line, &headLen, &headHash, &anchorLen, &anchorHash, &st.CursorState, &report)
+		&dev, &ino, &size, &ctime, &sampled, &off, &line, &headLen, &headHash, &anchorLen, &anchorHash, &contentHash, &hashState, &st.CursorState, &report)
 	if err != nil {
 		return st, err
 	}
@@ -166,6 +167,10 @@ func scanSource(sc interface{ Scan(...any) error }) (SourceState, error) {
 		}
 		copy(wm.HeadHash[:], headHash)
 		copy(wm.AnchorSum[:], anchorHash)
+		if len(contentHash) == 32 && len(hashState) > 0 {
+			copy(wm.ContentHash[:], contentHash)
+			wm.HashState = hashState
+		}
 		st.Watermark = wm
 	}
 	return st, nil
@@ -247,11 +252,18 @@ func (s *Store) SaveWatermark(ctx context.Context, sourceID int64, wm transcript
 }
 
 func (w *writeTx) saveWatermark(sourceID int64, wm *transcript.Watermark, state []byte) error {
+	var contentHash, hashState any
+	if len(wm.HashState) > 0 {
+		contentHash = wm.ContentHash[:]
+		hashState = wm.HashState
+	}
 	res, err := w.exec(`UPDATE sources SET wm_dev = ?, wm_ino = ?, wm_size = ?, wm_ctime = ?, wm_sampled_at = ?,
-		wm_offset = ?, wm_line_no = ?, wm_head_len = ?, wm_head_hash = ?, wm_anchor_len = ?, wm_anchor_hash = ?, cursor_state = ?
+		wm_offset = ?, wm_line_no = ?, wm_head_len = ?, wm_head_hash = ?, wm_anchor_len = ?, wm_anchor_hash = ?,
+		wm_content_hash = ?, wm_hash_state = ?, cursor_state = ?
 		WHERE id = ?`,
 		int64(wm.Identity.ID.Dev), int64(wm.Identity.ID.Ino), wm.Identity.Size, wm.Identity.CTime, wm.SampledAt,
-		wm.Offset, wm.LineNo, wm.HeadLen, wm.HeadHash[:], wm.AnchorLen, wm.AnchorSum[:], state, sourceID)
+		wm.Offset, wm.LineNo, wm.HeadLen, wm.HeadHash[:], wm.AnchorLen, wm.AnchorSum[:],
+		contentHash, hashState, state, sourceID)
 	if err != nil {
 		return err
 	}
