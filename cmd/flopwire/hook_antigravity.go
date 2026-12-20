@@ -25,7 +25,6 @@ func decodeHookInput(raw []byte, antigravityEvent string, in *hookInput) bool {
 	var payload struct {
 		ConversationID string `json:"conversationId"`
 		TranscriptPath string `json:"transcriptPath"`
-		FullyIdle      bool   `json:"fullyIdle"`
 	}
 	if json.Unmarshal(raw, &payload) != nil {
 		return false
@@ -52,11 +51,11 @@ func decodeHookInput(raw []byte, antigravityEvent string, in *hookInput) bool {
 	case "PreInvocation":
 		in.Event = evUserPromptSubmit
 	case "Stop":
-		// Stop can fire while background work is still running. It
-		// never means the Antigravity process closed the conversation.
-		if payload.FullyIdle {
-			in.Event = "Stop"
-		}
+		// Antigravity fires Stop when the turn execution loop finishes and
+		// returns control to the composer, even while background tasks or
+		// timers (fullyIdle=false) remain running. It never means the process
+		// closed the conversation.
+		in.Event = "Stop"
 	default:
 		return false
 	}

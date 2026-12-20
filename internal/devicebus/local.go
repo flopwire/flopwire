@@ -1212,13 +1212,15 @@ func (b *Bus) inboxLocal(ctx context.Context, q busproto.InboxQuery) (busproto.I
 		}
 		beforeAt, beforeID = ms(t), id
 	}
-	rows, err := b.st.db.QueryContext(ctx, `SELECT envelope,state,reason,delivered_at,read_at,
-			CASE WHEN to_session=? AND (?='' OR to_agent=?) AND NOT (from_session=? AND (?='' OR from_agent=?)) THEN 'received' ELSE 'sent' END
-		FROM devbus_messages WHERE origin='local' AND (
-			(to_session=? AND (?='' OR to_agent=?) AND state<>'refused' AND NOT ?)
-			OR (from_session=? AND (?='' OR from_agent=?)))
-		AND (?='' OR thread_id=?) AND (created_at<? OR (created_at=? AND id<?))
-		ORDER BY created_at DESC, id DESC LIMIT ?`,
+	rows, err := b.st.db.QueryContext(ctx, `SELECT m.envelope,m.state,m.reason,m.delivered_at,m.read_at,
+			COALESCE(w.outcome,''),COALESCE(w.reason,''),w.attempted_at,
+			CASE WHEN m.to_session=? AND (?='' OR m.to_agent=?) AND NOT (m.from_session=? AND (?='' OR m.from_agent=?)) THEN 'received' ELSE 'sent' END
+		FROM devbus_messages m LEFT JOIN devbus_wakes w ON w.message_id=m.id
+		WHERE m.origin='local' AND (
+			(m.to_session=? AND (?='' OR m.to_agent=?) AND m.state<>'refused' AND NOT ?)
+			OR (m.from_session=? AND (?='' OR m.from_agent=?)))
+		AND (?='' OR m.thread_id=?) AND (m.created_at<? OR (m.created_at=? AND m.id<?))
+		ORDER BY m.created_at DESC, m.id DESC LIMIT ?`,
 		session, q.Agent, q.Agent, session, q.Agent, q.Agent,
 		session, q.Agent, q.Agent, q.SentOnly,
 		session, q.Agent, q.Agent,
@@ -1229,9 +1231,9 @@ func (b *Bus) inboxLocal(ctx context.Context, q busproto.InboxQuery) (busproto.I
 	defer rows.Close()
 	now := b.cfg.Now()
 	for rows.Next() {
-		var raw, state, reason, dir string
-		var delivered, read sql.NullInt64
-		if err := rows.Scan(&raw, &state, &reason, &delivered, &read, &dir); err != nil {
+		var raw, state, reason, wakeOutcome, wakeReason, dir string
+		var delivered, read, wakeAt sql.NullInt64
+		if err := rows.Scan(&raw, &state, &reason, &delivered, &read, &wakeOutcome, &wakeReason, &wakeAt, &dir); err != nil {
 			return out, err
 		}
 		var it busproto.InboxItem
@@ -1242,6 +1244,13 @@ func (b *Bus) inboxLocal(ctx context.Context, q busproto.InboxQuery) (busproto.I
 			state = string(busproto.StateQueued) // a lease is not a delivery yet; the server shows it queued too
 		}
 		it.Direction, it.State, it.Reason = dir, busproto.State(state), reason
+		if wakeOutcome == busproto.WakeOutcomeSubmitted || wakeOutcome == busproto.WakeOutcomeFailed {
+			it.WakeOutcome, it.WakeReason = wakeOutcome, wakeReason
+			if wakeAt.Valid {
+				t := time.UnixMilli(wakeAt.Int64).UTC()
+				it.WakeAt = &t
+			}
+		}
 		if delivered.Valid {
 			t := time.UnixMilli(delivered.Int64).UTC()
 			it.DeliveredAt = &t

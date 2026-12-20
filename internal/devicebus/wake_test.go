@@ -3,6 +3,7 @@ package devicebus
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -495,6 +496,188 @@ func TestSessionsCoalescesConcurrentPresenceCalls(t *testing.T) {
 		got := <-leaderDone
 		if got.err != nil || len(got.all) != 1 || got.all[0].SessionID != "leader-ok" {
 			t.Fatalf("leader got (%+v, %v), want leader-ok", got.all, got.err)
+		}
+	})
+}
+
+type codedWakeErr struct {
+	code string
+	msg  string
+}
+
+func (e codedWakeErr) Error() string      { return e.msg }
+func (e codedWakeErr) WakeReason() string { return e.code }
+
+func TestLocalWakeOutcomeExposedInInbox(t *testing.T) {
+	lb := newLocalBus(t)
+	failNext := true
+	lb.SetWaker(func(s Session) bool { return s.Agent == "claude" }, func(context.Context, Session, string) error {
+		if failNext {
+			return codedWakeErr{code: busproto.WakeReasonComposerNotReady, msg: "composer mismatch"}
+		}
+		return nil
+	})
+	lb.advance(time.Second)
+	failed, err := lb.send(t, "aaaa1111", "bbbb", "first", func(r *busproto.SendRequest) { r.Wake = true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lb.wakePending(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if messages, _ := deliver(lb.Bus, "bbbb3333", "", Limit{}); len(messages) != 1 {
+		t.Fatalf("expected 1 message delivered: %+v", messages)
+	}
+
+	failNext = false
+	lb.advance(time.Second)
+	okMsg, err := lb.send(t, "aaaa1111", "bbbb", "second", func(r *busproto.SendRequest) { r.Wake = true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lb.wakePending(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	inbox, err := lb.inboxLocal(ctx, busproto.InboxQuery{Session: "aaaa1111", Agent: "claude", SentOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]busproto.InboxItem{}
+	for _, m := range inbox.Messages {
+		byID[m.ID] = m
+	}
+	if fm := byID[failed.ID]; fm.WakeOutcome != busproto.WakeOutcomeFailed || fm.WakeReason != busproto.WakeReasonComposerNotReady || fm.WakeAt == nil {
+		t.Fatalf("failed local inbox item: %+v", fm)
+	}
+	if om := byID[okMsg.ID]; om.WakeOutcome != busproto.WakeOutcomeSubmitted || om.WakeReason != "" || om.WakeAt == nil {
+		t.Fatalf("submitted local inbox item: %+v", om)
+	}
+}
+
+type wakeReportServer struct {
+	*fakeServer
+	ackFn func(busproto.AckRequest) (busproto.AckResponse, error)
+}
+
+func (s *wakeReportServer) Ack(_ context.Context, req busproto.AckRequest) (busproto.AckResponse, error) {
+	s.mu.Lock()
+	s.ackReqs = append(s.ackReqs, req)
+	s.mu.Unlock()
+	return s.ackFn(req)
+}
+
+func TestWakeOutcomeSyncsAndDowngradesGracefully(t *testing.T) {
+	t.Run("syncs_wakes_and_marks_done_or_rejected", func(t *testing.T) {
+		srv := &wakeReportServer{
+			fakeServer: newFakeServer(),
+			ackFn: func(req busproto.AckRequest) (busproto.AckResponse, error) {
+				var taken, rej []string
+				for _, w := range req.Wakes {
+					if w.ID == "m-ok" {
+						taken = append(taken, w.ID)
+					} else {
+						rej = append(rej, w.ID)
+					}
+				}
+				return busproto.AckResponse{Acked: []string{}, Rejected: []string{}, Read: []string{}, ReadRejected: []string{}, Wakes: taken, WakeRejected: rej}, nil
+			},
+		}
+		p := &presenceSrc{}
+		b := openBus(t, filepath.Join(t.TempDir(), "bus.db"), testConfig(srv, nil), p)
+		p.set(sess("target-1", "antigravity", "/src/api", false))
+		b.SetWaker(func(Session) bool { return true }, func(context.Context, Session, string) error {
+			return codedWakeErr{code: busproto.WakeReasonPaneChanged, msg: "changed"}
+		})
+		now := b.cfg.Now()
+		for _, id := range []string{"m-ok", "m-rej"} {
+			env := busproto.Envelope{
+				ID: id, ThreadID: id, From: "sender-1", FromAgent: "claude",
+				ToSession: "target-1", ToAgent: "antigravity", Addressed: "session",
+				Sender: busproto.SenderOwn, Intent: busproto.IntentInform,
+				Body: "hi", Sent: now, ExpiresAt: now.Add(time.Hour), WakeRequested: true,
+			}
+			if err := b.st.upsertServer(ctx, b.st.db, env); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := b.wakePending(ctx); err != nil {
+			t.Fatal(err)
+		}
+		n, _, err := b.sendAcks(ctx)
+		if err != nil || n != 2 {
+			t.Fatalf("sendAcks = (%d, %v), want (2, nil)", n, err)
+		}
+		var ackOK, ackRej string
+		if err := b.st.db.QueryRow(`SELECT ack FROM devbus_wakes WHERE message_id='m-ok'`).Scan(&ackOK); err != nil || ackOK != "done" {
+			t.Fatalf("m-ok ack=%q err=%v", ackOK, err)
+		}
+		if err := b.st.db.QueryRow(`SELECT ack FROM devbus_wakes WHERE message_id='m-rej'`).Scan(&ackRej); err != nil || ackRej != "rejected" {
+			t.Fatalf("m-rej ack=%q err=%v", ackRej, err)
+		}
+		if n, _, err := b.sendAcks(ctx); err != nil || n != 0 {
+			t.Fatalf("expected no remaining owed acks, got (%d, %v)", n, err)
+		}
+	})
+
+	t.Run("old_server_ignoring_wakes_does_not_spin_or_block_acks", func(t *testing.T) {
+		srv := &wakeReportServer{
+			fakeServer: newFakeServer(),
+			ackFn: func(req busproto.AckRequest) (busproto.AckResponse, error) {
+				// Older server ignores Wakes and only acks IDs.
+				return busproto.AckResponse{Acked: req.IDs, Rejected: []string{}, Read: []string{}, ReadRejected: []string{}}, nil
+			},
+		}
+		b := openBus(t, filepath.Join(t.TempDir(), "bus.db"), testConfig(srv, nil), nil)
+		now := b.cfg.Now()
+		if _, err := b.st.db.Exec(`INSERT INTO devbus_wakes(message_id,attempted_at,outcome,reason,ack) VALUES('m-wake',?,'failed','pane_not_found','owed')`, ms(now)); err != nil {
+			t.Fatal(err)
+		}
+		env := busproto.Envelope{
+			ID: "m-deliv", ThreadID: "m-deliv", From: "sender-1", FromAgent: "claude",
+			ToSession: "target-1", ToAgent: "antigravity", Addressed: "session",
+			Sender: busproto.SenderOwn, Intent: busproto.IntentInform,
+			Body: "hi", Sent: now, ExpiresAt: now.Add(time.Hour),
+		}
+		if err := b.st.upsertServer(ctx, b.st.db, env); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.st.db.Exec(`UPDATE devbus_messages SET state='delivered', ack='owed' WHERE id='m-deliv'`); err != nil {
+			t.Fatal(err)
+		}
+		n, _, err := b.sendAcks(ctx)
+		if err != nil || n != 1 {
+			t.Fatalf("sendAcks = (%d, %v), want (1, nil)", n, err)
+		}
+		// Subsequent poll skips wakes for this server key so runAcks does not spin.
+		n, _, err = b.sendAcks(ctx)
+		if err != nil || n != 0 {
+			t.Fatalf("second sendAcks = (%d, %v), want (0, nil)", n, err)
+		}
+		if len(srv.ackReqs) != 1 {
+			t.Fatalf("expected 1 ack request, got %d", len(srv.ackReqs))
+		}
+	})
+
+	t.Run("old_server_400_on_wakes_only_stops_retrying", func(t *testing.T) {
+		srv := &wakeReportServer{
+			fakeServer: newFakeServer(),
+			ackFn: func(req busproto.AckRequest) (busproto.AckResponse, error) {
+				return busproto.AckResponse{}, fail(400, busproto.CodeBadRequest, "ids required")
+			},
+		}
+		b := openBus(t, filepath.Join(t.TempDir(), "bus.db"), testConfig(srv, nil), nil)
+		now := b.cfg.Now()
+		if _, err := b.st.db.Exec(`INSERT INTO devbus_wakes(message_id,attempted_at,outcome,reason,ack) VALUES('m-wake',?,'failed','pane_not_found','owed')`, ms(now)); err != nil {
+			t.Fatal(err)
+		}
+		n, _, err := b.sendAcks(ctx)
+		if err != nil || n != 0 {
+			t.Fatalf("sendAcks = (%d, %v), want (0, nil)", n, err)
+		}
+		n, _, err = b.sendAcks(ctx)
+		if err != nil || n != 0 || len(srv.ackReqs) != 1 {
+			t.Fatalf("expected single attempt, got n=%d err=%v reqs=%d", n, err, len(srv.ackReqs))
 		}
 	})
 }

@@ -12,10 +12,33 @@ import (
 	"strings"
 	"time"
 
+	"github.com/flopwire/flopwire/internal/busproto"
 	"github.com/flopwire/flopwire/internal/devicebus"
 	"github.com/flopwire/flopwire/internal/fsprobe"
 	"github.com/google/uuid"
 )
+
+type wakeError struct {
+	code   string
+	detail string
+	err    error
+}
+
+func (e *wakeError) Error() string {
+	if e.detail != "" && e.err != nil {
+		return e.detail + ": " + e.err.Error()
+	}
+	if e.detail != "" {
+		return e.detail
+	}
+	if e.err != nil {
+		return e.err.Error()
+	}
+	return e.code
+}
+
+func (e *wakeError) Unwrap() error      { return e.err }
+func (e *wakeError) WakeReason() string { return e.code }
 
 // Native delivery uses the harness's input route, never writes harness files,
 // changes permissions, launches an agent, or resumes a closed session.
@@ -91,11 +114,11 @@ func (a *Agent) wakeSession(ctx context.Context, s devicebus.Session, text strin
 	case "claude":
 		socket, err := a.claudeWakeSocket(s.SessionID)
 		if err != nil {
-			return err
+			return &wakeError{code: busproto.WakeReasonSocketUnavailable, err: err}
 		}
 		conn, err := (&net.Dialer{}).DialContext(ctx, "unix", socket)
 		if err != nil {
-			return err
+			return &wakeError{code: busproto.WakeReasonSocketUnavailable, err: err}
 		}
 		defer conn.Close()
 		deadline := time.Now().Add(3 * time.Second)
@@ -103,16 +126,19 @@ func (a *Agent) wakeSession(ctx context.Context, s devicebus.Session, text strin
 			deadline = d
 		}
 		conn.SetDeadline(deadline)
-		return json.NewEncoder(conn).Encode(map[string]any{"type": "user", "session_id": s.SessionID, "from": "flopwire", "message": map[string]any{"role": "user", "content": text}})
+		if err := json.NewEncoder(conn).Encode(map[string]any{"type": "user", "session_id": s.SessionID, "from": "flopwire", "message": map[string]any{"role": "user", "content": text}}); err != nil {
+			return &wakeError{code: busproto.WakeReasonCommandFailed, detail: "claude wake write", err: err}
+		}
+		return nil
 	case "codex":
 		if _, err := uuid.Parse(s.SessionID); err != nil {
-			return err
+			return &wakeError{code: busproto.WakeReasonUnsupported, detail: "invalid codex session id"}
 		}
 		// Queue only for a session still witnessed live. A closure racing this
 		// command can leave the native item pending until manual resume.
 		live, err := a.BusPresence(ctx)
 		if err != nil {
-			return err
+			return &wakeError{code: busproto.WakeReasonCommandFailed, detail: "codex presence", err: err}
 		}
 		found := false
 		for _, v := range live {
@@ -122,13 +148,13 @@ func (a *Agent) wakeSession(ctx context.Context, s devicebus.Session, text strin
 			}
 		}
 		if !found {
-			return fmt.Errorf("recipient ended before wake")
+			return &wakeError{code: busproto.WakeReasonSessionEnded, detail: "recipient ended before wake"}
 		}
 		output, err := exec.CommandContext(ctx, "codex", "queue", "--thread", s.SessionID, "--message", text).CombinedOutput()
 		if err != nil {
-			return fmt.Errorf("codex queue: %w: %.500s", err, output)
+			return &wakeError{code: busproto.WakeReasonCommandFailed, detail: fmt.Sprintf("codex queue: %.500s", output), err: err}
 		}
 		return nil
 	}
-	return fmt.Errorf("native wake is not supported by %s", s.Agent)
+	return &wakeError{code: busproto.WakeReasonUnsupported, detail: fmt.Sprintf("native wake is not supported by %s", s.Agent)}
 }

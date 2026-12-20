@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os/exec"
 	"regexp"
@@ -10,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/flopwire/flopwire/internal/busproto"
 	"github.com/flopwire/flopwire/internal/devicebus"
 	"github.com/flopwire/flopwire/internal/retrieval/local"
 	"github.com/flopwire/flopwire/internal/transcript"
@@ -47,18 +47,24 @@ func antigravityPanes(ctx context.Context) map[int]string {
 	return panes
 }
 
+const maxAgyTrayRows = 12
+
 var agyPlaceholder = regexp.MustCompile(`^\x1b\[94m>\x1b\[39m \x1b\[90m[^\x1b]+(?:\x1b\[39m)?$`)
 var agySGR = regexp.MustCompile("\x1b\\[[0-9;]*m")
-var errAgyComposer = errors.New("Antigravity pane is not at the expected composer")
+var agyTrayTask = regexp.MustCompile(`^  ● \[\d{2}:\d{2}:\d{2}\] .+ running$`)
+var agyTrayAgent = regexp.MustCompile(`^  ● Agent\(.+\)  .+ · (?:\d+[dhms])+$`)
+var agyTrayOverflow = regexp.MustCompile(`^  ↓ [1-9][0-9]* more$`)
 
-// Capture only the four bottom rows. A draft may place the cursor at its
-// start, so cursor position alone is insufficient. The placeholder is dim,
+// Capture from the composer's top border through the footer. Antigravity may
+// render a background task/subagent tray between the composer bottom border
+// and the footer, shifting cursor_y upward. A draft may place the cursor at
+// its start, so cursor position alone is insufficient. The placeholder is dim,
 // unlike a draft containing the same words. Unknown layouts fail closed.
 func checkAgyComposer(ctx context.Context, pane string, pid int, draft string) (string, error) {
 	format := paneIdentity + " #{cursor_x} #{cursor_y} #{pane_width} #{pane_height}"
 	raw, err := wakeTmux(ctx, "display-message", "-p", "-t", pane, format)
 	if err != nil {
-		return "", err
+		return "", &wakeError{code: busproto.WakeReasonCommandFailed, detail: "tmux display-message", err: err}
 	}
 	state := strings.TrimSpace(string(raw))
 	var actual, x, y, w, h int
@@ -66,69 +72,98 @@ func checkAgyComposer(ctx context.Context, pane string, pid int, draft string) (
 	var dead, mode, sync, alt, cursor int
 	_, err = fmt.Sscan(state, &actual, &cmd, &dead, &mode, &sync, &alt, &cursor, &x, &y, &w, &h)
 	if err != nil || actual != pid || cmd != "agy" || dead != 0 || mode != 0 || sync != 0 || alt != 1 || cursor != 1 {
-		return "", errAgyComposer
+		return "", &wakeError{code: busproto.WakeReasonComposerNotReady, detail: fmt.Sprintf("Antigravity pane is not at the expected composer (cmd=%s dead=%d mode=%d sync=%d alt=%d cursor=%d)", cmd, dead, mode, sync, alt, cursor)}
 	}
-	if h < 4 || y != h-3 || x != 2+len(draft) || w < 32 || w > 4096 {
-		return "", errAgyComposer
+	below := h - 1 - y
+	if h < 4 || y < 1 || x != 2+len(draft) || w < 32 || w > 4096 || (below != 2 && (below < 4 || below > 3+maxAgyTrayRows)) {
+		return "", &wakeError{code: busproto.WakeReasonComposerNotReady, detail: fmt.Sprintf("Antigravity pane is not at the expected composer (cursor=%d,%d size=%dx%d)", x, y, w, h)}
 	}
-	raw, err = wakeTmux(ctx, "capture-pane", "-p", "-e", "-t", pane, "-S", strconv.Itoa(h-4), "-E", strconv.Itoa(h-1))
+	raw, err = wakeTmux(ctx, "capture-pane", "-p", "-e", "-t", pane, "-S", strconv.Itoa(y-1), "-E", strconv.Itoa(h-1))
 	if err != nil {
-		return "", err
+		return "", &wakeError{code: busproto.WakeReasonCommandFailed, detail: "tmux capture-pane", err: err}
 	}
-	if !agyComposerRows(string(raw), w, draft) {
-		return "", errAgyComposer
+	if ok, reason := agyComposerRows(string(raw), w, draft); !ok || len(strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")) != below+2 {
+		if reason == "" {
+			reason = "row_count"
+		}
+		return "", &wakeError{code: busproto.WakeReasonComposerNotReady, detail: fmt.Sprintf("Antigravity pane is not at the expected composer (check=%s cursor=%d,%d size=%dx%d)", reason, x, y, w, h)}
 	}
 	// Recheck the identity, mode, and cursor in tmux's command queue at
 	// dispatch. Never submit after a pane replacement, resize or mode change.
 	return "#{==:" + format + "," + state + "}", nil
 }
 
-func agyComposerRows(raw string, width int, draft string) bool {
+func agyComposerRows(raw string, width int, draft string) (bool, string) {
 	rows := strings.Split(strings.TrimSuffix(raw, "\n"), "\n")
-	if len(rows) != 4 {
-		return false
+	if len(rows) != 4 && (len(rows) < 6 || len(rows) > 5+maxAgyTrayRows) {
+		return false, "row_count"
 	}
 	border := strings.Repeat("─", width)
 	if agySGR.ReplaceAllString(rows[0], "") != border || agySGR.ReplaceAllString(rows[2], "") != border {
-		return false
+		return false, "border"
+	}
+	if len(rows) > 4 {
+		if agySGR.ReplaceAllString(rows[len(rows)-2], "") != border {
+			return false, "border"
+		}
+		tray := rows[3 : len(rows)-2]
+		for i, r := range tray {
+			plain := agySGR.ReplaceAllString(r, "")
+			if agyTrayTask.MatchString(plain) || agyTrayAgent.MatchString(plain) {
+				continue
+			}
+			if i == len(tray)-1 && len(tray) >= 2 && agyTrayOverflow.MatchString(plain) {
+				continue
+			}
+			return false, "tray"
+		}
 	}
 	line := agySGR.ReplaceAllString(rows[1], "")
-	footer := agySGR.ReplaceAllString(rows[3], "")
+	footer := agySGR.ReplaceAllString(rows[len(rows)-1], "")
 	if draft != "" {
-		return line == "> "+draft && strings.HasPrefix(footer, " ")
+		if !strings.HasPrefix(footer, " ") {
+			return false, "footer"
+		}
+		if line != "> "+draft {
+			return false, "draft"
+		}
+		return true, ""
 	}
 	if !strings.HasPrefix(footer, "? for shortcuts") {
-		return false
+		return false, "footer"
 	}
-	return line == ">" || agyPlaceholder.MatchString(rows[1])
+	if line == ">" || agyPlaceholder.MatchString(rows[1]) {
+		return true, ""
+	}
+	return false, "draft"
 }
 
 func guardedAgyKeys(ctx context.Context, pane, guard, keys string) error {
 	// Both branches run inside tmux. Only a positive marker confirms dispatch.
 	out, err := wakeTmux(ctx, "if-shell", "-F", "-t", pane, guard, "send-keys -t "+pane+" "+keys+" ; display-message -p submitted", "display-message -p changed")
 	if err != nil {
-		return err
+		return &wakeError{code: busproto.WakeReasonCommandFailed, detail: "tmux send-keys", err: err}
 	}
 	if strings.TrimSpace(string(out)) != "submitted" {
-		return errAgyComposer
+		return &wakeError{code: busproto.WakeReasonPaneChanged, detail: "Antigravity pane changed before keys were sent"}
 	}
 	return nil
 }
 
 func (a *Agent) wakeAntigravity(ctx context.Context, s devicebus.Session) error {
 	if busy, _ := a.hookBusy(transcript.AgentAntigravity, s.SessionID); busy {
-		return errAgyComposer
+		return &wakeError{code: busproto.WakeReasonSessionBusy, detail: "Antigravity session is busy"}
 	}
 	// Bypass the presence cache when issuing actual input.
 	var live local.AntigravityPresence
 	holders, ok := live.Holders(ctx, a.cfg.AntigravityRoot)
 	pid := uniqueAntigravityPID(holders, s.SessionID)
 	if !ok || pid <= 1 {
-		return errors.New("Antigravity conversation lock is no longer held")
+		return &wakeError{code: busproto.WakeReasonLockNotHeld, detail: "Antigravity conversation lock is no longer held"}
 	}
 	pane := antigravityPanes(ctx)[pid]
 	if pane == "" {
-		return errors.New("Antigravity process has no eligible tmux pane")
+		return &wakeError{code: busproto.WakeReasonPaneNotFound, detail: "Antigravity process has no eligible tmux pane"}
 	}
 	guard, err := checkAgyComposer(ctx, pane, pid, "")
 	if err != nil {
@@ -150,7 +185,7 @@ func (a *Agent) wakeAntigravity(ctx context.Context, s devicebus.Session) error 
 			return guardedAgyKeys(ctx, pane, guard, "Enter")
 		}
 	}
-	return errAgyComposer
+	return &wakeError{code: busproto.WakeReasonPaneChanged, detail: "Antigravity composer did not show the expected wake notice"}
 }
 
 func uniqueAntigravityPID(holders map[string]int, session string) int {

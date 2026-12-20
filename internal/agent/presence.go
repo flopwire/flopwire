@@ -819,6 +819,9 @@ func (a *Agent) BusPresence(ctx context.Context) ([]devicebus.Session, error) {
 	}
 	a.turns.mu.Lock()
 	for id, v := range a.turns.m {
+		if read, ok := reg.reg.Read[string(id.agent)]; ok && !read {
+			continue
+		}
 		if now.Sub(v.at) > hookBusyCap && !liveKeys[id] {
 			delete(a.turns.m, id)
 		}

@@ -144,3 +144,44 @@ func TestInboxVersion4MigrationFailureIsAtomic(t *testing.T) {
 		t.Fatalf("failed migration partially committed: version=%d index=%d", version, index)
 	}
 }
+
+func TestVersion5WakeTableAddsColumnsInPlace(t *testing.T) {
+	path := populatedV4Inbox(t)
+	st, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an earlier v5 devbus_wakes table lacking reason and ack columns.
+	if _, err := st.db.Exec(`DROP TABLE devbus_wakes;
+CREATE TABLE devbus_wakes (
+ message_id TEXT PRIMARY KEY,
+ attempted_at INTEGER NOT NULL,
+ outcome TEXT NOT NULL DEFAULT 'attempted'
+);
+INSERT INTO devbus_wakes(message_id, attempted_at, outcome) VALUES ('old-wake', 1700000000000, 'failed');`); err != nil {
+		st.db.Close()
+		t.Fatal(err)
+	}
+	st.db.Close()
+
+	st, err = openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.db.Close()
+	var version int
+	var outcome, reason, ack string
+	if err := st.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.db.QueryRow(`SELECT outcome, reason, ack FROM devbus_wakes WHERE message_id='old-wake'`).Scan(&outcome, &reason, &ack); err != nil {
+		t.Fatal(err)
+	}
+	if version != 5 || outcome != "failed" || reason != "" || ack != "" {
+		t.Fatalf("upgraded wake row: version=%d outcome=%q reason=%q ack=%q", version, outcome, reason, ack)
+	}
+	var idx int
+	if err := st.db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='index' AND name='devbus_wake_ack'`).Scan(&idx); err != nil || idx != 1 {
+		t.Fatalf("devbus_wake_ack index count=%d err=%v", idx, err)
+	}
+}
