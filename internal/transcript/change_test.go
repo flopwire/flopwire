@@ -3,6 +3,7 @@ package transcript
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -307,14 +308,178 @@ func TestReadRecorderWatermarkSeesRewriteDuringParse(t *testing.T) {
 		// Without a rewrite the recorded watermark equals the file's.
 		f.b = orig
 		clean, _ := NewWatermark(f, id, time.Unix(0, 1e12), next)
-		if wm2, _ := rec.Watermark(id, time.Unix(0, 1e12), next); wm2 != clean {
-			t.Fatalf("start %d: recorded watermark differs from the file's on an unchanged file", start)
+		wm2, _ := rec.Watermark(id, time.Unix(0, 1e12), next)
+		if start == 0 {
+			if !wm2.Equal(clean) {
+				t.Fatalf("start %d: recorded watermark differs from the file's on an unchanged file", start)
+			}
+		} else {
+			wm2NoHash := clean
+			wm2NoHash.ContentHash = [32]byte{}
+			wm2NoHash.HashState = nil
+			if !wm2.Equal(wm2NoHash) {
+				t.Fatalf("start %d: legacy recorded watermark differs from the file's on an unchanged file", start)
+			}
 		}
 		// Nothing new to read: the primed window still covers the anchor.
-		rec2, _ := NewReadRecorder(f, next.Offset)
+		rec2, _ := NewReadRecorderFrom(f, &clean)
 		again := scanAll(t, rec2, next, id.Size)
-		if wm3, _ := rec2.Watermark(id, time.Unix(0, 1e12), again); wm3 != clean {
+		if wm3, _ := rec2.Watermark(id, time.Unix(0, 1e12), again); !wm3.Equal(clean) {
 			t.Fatalf("start %d: primed-only watermark differs", start)
 		}
+	}
+}
+
+func TestDecideMetadataOnlyTouchUnchanged(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s.jsonl")
+	body := lines("a", 2000, 60) // > head + anchor windows
+	writeFile(t, path, body)
+	w := indexFile(t, path)
+	if len(w.HashState) == 0 {
+		t.Fatal("expected HashState to be populated")
+	}
+	tick()
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(path, past, past); err != nil {
+		t.Fatal(err)
+	}
+	c := decide(t, &w, path)
+	if c.Decision != Unchanged || !c.Verified {
+		t.Fatalf("metadata-only touch: got %+v, want verified Unchanged", c)
+	}
+}
+
+func TestDecideLegacyWatermarkWithoutContentHashRewritesOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s.jsonl")
+	body := lines("a", 2000, 60)
+	writeFile(t, path, body)
+	w := indexFile(t, path)
+	w.ContentHash = [32]byte{}
+	w.HashState = nil
+	tick()
+	past := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(path, past, past); err != nil {
+		t.Fatal(err)
+	}
+	c := decide(t, &w, path)
+	if c.Decision != Rewrite || !strings.Contains(c.Reason, "without growing") {
+		t.Fatalf("legacy watermark ctime change: got %+v, want Rewrite", c)
+	}
+}
+
+func TestDecideIncompleteTrailingLineStillRewrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s.jsonl")
+	body := lines("a", 2000, 60) + `{"partial":`
+	writeFile(t, path, body)
+	w := indexFile(t, path)
+	if w.Offset >= w.Identity.Size {
+		t.Fatalf("expected offset %d < size %d", w.Offset, w.Identity.Size)
+	}
+	tick()
+	past := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(path, past, past); err != nil {
+		t.Fatal(err)
+	}
+	c := decide(t, &w, path)
+	if c.Decision != Rewrite || !strings.Contains(c.Reason, "without growing") {
+		t.Fatalf("incomplete trailing line with ctime change: got %+v, want Rewrite", c)
+	}
+}
+
+func TestReadRecorderFromIncrementalHashMatchesFull(t *testing.T) {
+	var allLines []string
+	for i := range 6000 {
+		allLines = append(allLines, fmt.Sprintf(`{"n":%d,"pad":"%s"}`, i, strings.Repeat("q", 55)))
+	}
+	part1 := strings.Join(allLines[:3000], "\n") + "\n" + `{"partial":`
+	part2 := `1}` + "\n" + strings.Join(allLines[3000:], "\n") + "\n"
+	dir := t.TempDir()
+	path := filepath.Join(dir, "s.jsonl")
+	writeFile(t, path, part1)
+
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id1, _ := StatIdentity(path)
+	rec1, err := NewReadRecorderFrom(f, nil)
+	if err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	cur1 := scanAll(t, rec1, Cursor{}, id1.Size)
+	wm1, err := rec1.Watermark(id1, time.Unix(0, 1e12), cur1)
+	f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want1 := sha256.Sum256([]byte(part1[:cur1.Offset]))
+	if wm1.ContentHash != want1 || len(wm1.HashState) == 0 {
+		t.Fatalf("initial incremental hash mismatch: got %x, want %x", wm1.ContentHash, want1)
+	}
+
+	// Append completing the partial line plus > recordWindow bytes.
+	appendFile(t, path, part2)
+	id2, _ := StatIdentity(path)
+	f, err = os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec2, err := NewReadRecorderFrom(f, &wm1)
+	if err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	cur2 := scanAll(t, rec2, cur1, id2.Size)
+	// Simulate an oversized-line re-read of an earlier span inside the file.
+	re := make([]byte, 4096)
+	_, _ = rec2.ReadAt(re, 1024)
+	wm2, err := rec2.Watermark(id2, time.Unix(0, 2e12), cur2)
+	f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	full := part1 + part2
+	want2 := sha256.Sum256([]byte(full[:cur2.Offset]))
+	if wm2.ContentHash != want2 || len(wm2.HashState) == 0 {
+		t.Fatalf("appended incremental hash mismatch: got %x, want %x", wm2.ContentHash, want2)
+	}
+
+	// Subsequent metadata-only touch must decide Unchanged.
+	tick()
+	past := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(path, past, past); err != nil {
+		t.Fatal(err)
+	}
+	c := decide(t, &wm2, path)
+	if c.Decision != Unchanged || !c.Verified {
+		t.Fatalf("after incremental append, chtimes got %+v, want verified Unchanged", c)
+	}
+}
+
+func TestExtendWatermarkIncrementalMatchesFull(t *testing.T) {
+	part1 := lines("a", 1500, 60)
+	part2 := lines("b", 1500, 60)
+	full := []byte(part1 + part2)
+
+	wm1, err := NewWatermark(bytes.NewReader([]byte(part1)), Identity{ID: FileID{1, 2}, Size: int64(len(part1)), CTime: 1}, time.Unix(0, 1e12), Cursor{Offset: int64(len(part1)), LineNo: 1500})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id2 := Identity{ID: FileID{1, 2}, Size: int64(len(full)), CTime: 2}
+	cur2 := Cursor{Offset: int64(len(full)), LineNo: 3000}
+	ext, err := ExtendWatermark(&wm1, bytes.NewReader(full), id2, time.Unix(0, 2e12), cur2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := NewWatermark(bytes.NewReader(full), id2, time.Unix(0, 2e12), cur2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ext.Equal(want) {
+		t.Fatalf("ExtendWatermark mismatch:\ngot:  %x (state %d bytes)\nwant: %x (state %d bytes)", ext.ContentHash, len(ext.HashState), want.ContentHash, len(want.HashState))
 	}
 }

@@ -146,24 +146,59 @@ func (a *Agent) repoChanged(key placeKey) {
 	}
 }
 
+type recoverUpdate struct {
+	key       placeKey
+	old, next placed
+	foundHow  string
+	ambiguous bool
+	newCands  bool
+}
+
+type recoverPlan struct {
+	updates []recoverUpdate
+	repos   int
+	t0      time.Time
+}
+
 // recoverAndEnforce runs a pass and, when it settled or changed any
 // placement, enforces the rules again with them. It reports whether it
 // did.
 func (a *Agent) recoverAndEnforce(ctx context.Context) bool {
-	// Yield before excluding indexing. Once this gate is held, workers may
-	// become busy waiting for it; they cannot make progress until we release
-	// it, so waiting for them inside the scan would delay every transcript.
+	// Yield before scanning. The read-only repository/transcript scan runs
+	// outside captureScopeMu so slow git checks never block indexing or hooks.
 	a.waitQuiet(ctx)
+	plan := a.recoverScan(ctx)
+	if len(plan.updates) == 0 {
+		return false
+	}
 	a.captureScopeMu.Lock()
 	defer a.captureScopeMu.Unlock()
-	r := a.recoverPass(ctx)
-	n := 0
-	for _, v := range r.Found {
-		n += v
+	r := recoverResult{Found: map[string]int{}, Repos: plan.repos}
+	for _, u := range plan.updates {
+		if a.replacePlace(u.key, u.old, u.next) {
+			r.Checked++
+			if u.old.checked == 0 {
+				r.First++
+			}
+			if u.foundHow != "" {
+				r.Found[u.foundHow]++
+			}
+			if u.ambiguous {
+				r.Ambiguous++
+			}
+			if u.newCands {
+				r.NewCands++
+			}
+		}
 	}
+	r.Took = time.Since(plan.t0)
 	if r.Checked > 0 {
 		a.log.Info("agent: looked for the checkouts of deleted worktrees", "sessions", r.Checked, "found", r.Found,
 			"ambiguous", r.Ambiguous, "repositories", r.Repos, "took", r.Took.Round(time.Millisecond))
+	}
+	n := 0
+	for _, v := range r.Found {
+		n += v
 	}
 	if r.First == 0 && n == 0 && r.NewCands == 0 || ctx.Err() != nil || !a.policy().pol.HasRules() {
 		return false // nothing changed that a rule could see
@@ -199,12 +234,38 @@ func (a *Agent) maybeRecover(ctx context.Context, done chan<- struct{}, onlyNew 
 }
 
 // recoverPass looks for the main checkout of every placement that needs
-// one and is due.
+// one and is due, and commits the results.
 func (a *Agent) recoverPass(ctx context.Context) recoverResult {
+	plan := a.recoverScan(ctx)
+	res := recoverResult{Found: map[string]int{}, Repos: plan.repos}
+	for _, u := range plan.updates {
+		if a.replacePlace(u.key, u.old, u.next) {
+			res.Checked++
+			if u.old.checked == 0 {
+				res.First++
+			}
+			if u.foundHow != "" {
+				res.Found[u.foundHow]++
+			}
+			if u.ambiguous {
+				res.Ambiguous++
+			}
+			if u.newCands {
+				res.NewCands++
+			}
+		}
+	}
+	res.Took = time.Since(plan.t0)
+	return res
+}
+
+// recoverScan computes placement updates for due entries without holding
+// captureScopeMu.
+func (a *Agent) recoverScan(ctx context.Context) recoverPlan {
 	a.recoverMu.Lock()
 	defer a.recoverMu.Unlock()
 	t0 := time.Now()
-	res := recoverResult{Found: map[string]int{}}
+	plan := recoverPlan{t0: t0}
 	type entry = placeEntry
 	a.mu.Lock()
 	a.recoverDue, a.recoverAt = false, t0
@@ -234,10 +295,10 @@ func (a *Agent) recoverPass(ctx context.Context) recoverResult {
 		}
 	}
 	if len(due) == 0 {
-		return res
+		return plan
 	}
 	rc := newRepoCache(ctx, mains)
-	res.Repos = len(rc.repos)
+	plan.repos = len(rc.repos)
 	var wt *wtIndex // built on first need
 	for _, e := range due {
 		if ctx.Err() != nil {
@@ -291,30 +352,33 @@ func (a *Agent) recoverPass(ctx context.Context) recoverResult {
 			cs = append(cs, candidate{r, rc.remote[r]})
 		}
 		merged := candidates(encodeCandidates(cs))
+		var foundHow string
+		var ambiguous, newCands bool
 		switch {
 		case len(merged) == 1:
 			next.pl.Main, next.how, next.cands = merged[0].main, how, ""
 			if how != localindex.PlacedByRemote {
 				next.pl.Remote = merged[0].remote
 			}
-			res.Found[how]++
+			foundHow = how
 		case len(merged) > 1:
 			// Not one main checkout: the rules apply with each.
 			next.cands = encodeCandidates(merged)
-			res.Ambiguous++
+			ambiguous = true
 			if next.cands != e.p.cands {
-				res.NewCands++
+				newCands = true
 			}
 		}
-		if a.replacePlace(e.key, e.p, next) {
-			res.Checked++
-			if e.p.checked == 0 {
-				res.First++
-			}
-		}
+		plan.updates = append(plan.updates, recoverUpdate{
+			key:       e.key,
+			old:       e.p,
+			next:      next,
+			foundHow:  foundHow,
+			ambiguous: ambiguous,
+			newCands:  newCands,
+		})
 	}
-	res.Took = time.Since(t0)
-	return res
+	return plan
 }
 
 // waitQuiet yields to indexing: it waits (up to 2s) while jobs are queued

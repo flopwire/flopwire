@@ -372,6 +372,35 @@ func (a *Agent) authorizeCapture(ctx context.Context, spec devicesync.SourceSpec
 	if spec.Agent == transcript.AgentAntigravity {
 		return a.authorizeAntigravityCapture(ctx, spec)
 	}
+	a.captureScopeMu.RLock()
+	if !a.allowUpload(spec) {
+		a.captureScopeMu.RUnlock()
+		return nil, errCoworkHeld
+	}
+	a.mu.Lock()
+	t := a.targets[spec.Path]
+	a.mu.Unlock()
+	if t == nil {
+		nt := &target{path: spec.Path, kind: kindTranscript, src: transcript.Source{Agent: spec.Agent, SessionKey: spec.SessionKey}}
+		if spec.Parent != "" {
+			nt.kind, nt.owner, nt.parent = kindCompanion, spec.SessionKey, spec.Parent
+		}
+		keys, _ := a.coworkCaptureScope(nt)
+		protected := a.coworkOrigin(keys...) || a.nativeEvidenceRoot(spec.Path) != ""
+		a.captureScopeMu.RUnlock()
+		if protected {
+			return nil, errCoworkHeld
+		}
+		return nil, nil
+	}
+	keys, _ := a.coworkCaptureScope(t)
+	needsLease := a.coworkOrigin(keys...) || a.coworkScopePresent(keys) || a.desktopCodeScoped(spec.Path)
+	a.captureScopeMu.RUnlock()
+	if !needsLease {
+		return nil, nil
+	}
+
+	// Cowork and DesktopCode sources require an exclusive capture lease.
 	a.captureScopeMu.Lock()
 	release := a.captureScopeMu.Unlock
 	if !a.allowUpload(spec) {
@@ -379,7 +408,7 @@ func (a *Agent) authorizeCapture(ctx context.Context, spec devicesync.SourceSpec
 		return nil, errCoworkHeld
 	}
 	a.mu.Lock()
-	t := a.targets[spec.Path]
+	t = a.targets[spec.Path]
 	a.mu.Unlock()
 	if t == nil {
 		nt := &target{path: spec.Path, kind: kindTranscript, src: transcript.Source{Agent: spec.Agent, SessionKey: spec.SessionKey}}
@@ -394,7 +423,7 @@ func (a *Agent) authorizeCapture(ctx context.Context, spec devicesync.SourceSpec
 		}
 		return nil, nil
 	}
-	keys, _ := a.coworkCaptureScope(t)
+	keys, _ = a.coworkCaptureScope(t)
 	if !a.coworkOrigin(keys...) && !a.coworkScopePresent(keys) {
 		if a.desktopCodeScoped(spec.Path) {
 			return a.desktopCodeAuthorizationLocked(ctx, spec, t, release)

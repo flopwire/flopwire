@@ -21,9 +21,8 @@ import (
 	"github.com/flopwire/flopwire/internal/transcript"
 )
 
-// Recovery owns the exclusive capture gate. A worker that arrives after that
-// acquisition cannot become idle until recovery releases it, so yielding to
-// that worker while scanning would delay every transcript by two seconds.
+// Recovery scans outside the exclusive capture gate, so workers enqueued
+// during a scan finish indexing without waiting for recovery to complete.
 func TestRecoveryDoesNotWaitForWorkersBehindItsCaptureGate(t *testing.T) {
 	for _, site := range []string{"signals", "worktree index"} {
 		t.Run(site, func(t *testing.T) {
@@ -84,12 +83,21 @@ func TestRecoveryDoesNotWaitForWorkersBehindItsCaptureGate(t *testing.T) {
 			a.mu.Lock()
 			a.enqueueLocked(liveTarget, true)
 			a.mu.Unlock()
-			waitFor(t, func() bool { return a.work.index.Snapshot("index").InFlight == 1 })
-			a.mu.Lock()
-			busy := a.busy
-			a.mu.Unlock()
-			if busy != 1 {
-				t.Fatalf("busy workers=%d, want one waiting behind recovery", busy)
+			idle := make(chan struct{})
+			go func() { a.WaitIdle(); close(idle) }()
+			select {
+			case <-idle:
+			case <-time.After(2 * time.Second):
+				cancelPass()
+				release()
+				<-recovered
+				t.Fatal("worker blocked on recovery scan")
+			}
+			if err := f.store.Sync(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if n := f.sessions(liveSid); n != 2 {
+				t.Errorf("worker did not index the appended record during recovery scan: rows=%d", n)
 			}
 			release()
 			select {
@@ -97,17 +105,13 @@ func TestRecoveryDoesNotWaitForWorkersBehindItsCaptureGate(t *testing.T) {
 			case <-time.After(time.Second):
 				cancelPass()
 				<-recovered
-				t.Fatal("recovery waited for a worker that its capture gate prevents from running")
+				t.Fatal("recovery waited after scan release")
 			}
-			a.WaitIdle()
 			if err := f.store.Sync(context.Background()); err != nil {
 				t.Fatal(err)
 			}
 			if got := f.placement(goneSid); got.checked == 0 {
 				t.Error("recovery did not record its placement check")
-			}
-			if n := f.sessions(liveSid); n != 2 {
-				t.Errorf("worker did not index the appended record: rows=%d", n)
 			}
 		})
 	}

@@ -158,7 +158,11 @@ func (a *Agent) indexTranscript(ctx context.Context, t *target) (bool, error) {
 	sink.BatchSize = a.cfg.BatchRows
 	// The watermark hashes the bytes the parser consumed (P2), so a
 	// rewrite during the parse shows up at the next Decide.
-	rec, err := transcript.NewReadRecorder(f, cur.Offset)
+	var prevWM *transcript.Watermark
+	if change.Decision == transcript.Append {
+		prevWM = st.Watermark
+	}
+	rec, err := transcript.NewReadRecorderFrom(f, prevWM)
 	if err != nil {
 		return false, err
 	}
@@ -177,7 +181,7 @@ func (a *Agent) indexTranscript(ctx context.Context, t *target) (bool, error) {
 		change.Decision = transcript.Rewrite
 		sink = &cwdSink{Sink: a.store.NewSink(ctx, st.ID, gen), reads: readSightings{agent: t.src.Agent}}
 		sink.BatchSize = a.cfg.BatchRows
-		rec, err = transcript.NewReadRecorder(f, 0)
+		rec, err = transcript.NewReadRecorderFrom(f, nil)
 		if err != nil {
 			return false, err
 		}
@@ -253,7 +257,7 @@ func (a *Agent) indexTranscript(ctx context.Context, t *target) (bool, error) {
 	// A ctime-only rewrite can also be chmod: compare persisted byte evidence
 	// rather than treating every conservative Rewrite verdict as activity.
 	prior := st.Watermark
-	byteEvidenceChanged := prior != nil && (wm.Offset != prior.Offset || wm.HeadHash != prior.HeadHash || wm.AnchorSum != prior.AnchorSum || id.Size != prior.Identity.Size || id.ID != prior.Identity.ID)
+	byteEvidenceChanged := prior != nil && (wm.Offset != prior.Offset || wm.HeadHash != prior.HeadHash || wm.AnchorSum != prior.AnchorSum || wm.ContentHash != prior.ContentHash || id.Size != prior.Identity.Size || id.ID != prior.Identity.ID)
 	if indexedThisRun && !reparse && byteEvidenceChanged && change.Decision != transcript.Unchanged {
 		a.mu.Lock()
 		t.notice.Kind = devicesync.NoticeChanged
