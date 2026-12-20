@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.6.5](https://github.com/flopwire/flopwire/compare/v0.6.4...v0.6.5) (2026-12-20)
+
+
+### Dependencies
+
+* bump Go minor/patch dependencies ([#496](https://github.com/flopwire/flopwire/issues/496))
+* bump web `@types/react`, `@vitejs/plugin-react`, `vite` and rebuild embedded web assets ([#497](https://github.com/flopwire/flopwire/issues/497))
+* bump web `jsdom` from 30.1.3 to 31.3.0 ([#498](https://github.com/flopwire/flopwire/issues/498))
+* bump GitHub Actions (`actions/create-github-app-token` 3.4.0, `docker/login-action` 4) ([#499](https://github.com/flopwire/flopwire/issues/499), [#500](https://github.com/flopwire/flopwire/issues/500))
+
 ## [0.6.4](https://github.com/flopwire/flopwire/compare/v0.6.3...v0.6.4) (2026-12-18)
 
 
