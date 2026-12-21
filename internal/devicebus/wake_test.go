@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/flopwire/flopwire/internal/busproto"
+	"github.com/flopwire/flopwire/internal/client"
 )
 
 func TestWakeIsExplicitBatchedAndNeverAutomaticallyRetried(t *testing.T) {
@@ -646,16 +647,88 @@ func TestWakeOutcomeSyncsAndDowngradesGracefully(t *testing.T) {
 			t.Fatal(err)
 		}
 		n, _, err := b.sendAcks(ctx)
-		if err != nil || n != 1 {
-			t.Fatalf("sendAcks = (%d, %v), want (1, nil)", n, err)
+		if err != nil || n != 1 || len(srv.ackReqs[0].Wakes) != 0 {
+			t.Fatalf("sendAcks = (%d, %v) with %+v, want the receipt alone", n, err, srv.ackReqs[0])
 		}
-		// Subsequent poll skips wakes for this server key so runAcks does not spin.
+		// The wake report goes alone; the server ignores it.
 		n, _, err = b.sendAcks(ctx)
-		if err != nil || n != 0 {
-			t.Fatalf("second sendAcks = (%d, %v), want (0, nil)", n, err)
+		if err != nil || n != 0 || len(srv.ackReqs) != 2 || len(srv.ackReqs[1].Wakes) != 1 {
+			t.Fatalf("second sendAcks = (%d, %v), requests %+v", n, err, srv.ackReqs)
 		}
-		if len(srv.ackReqs) != 1 {
-			t.Fatalf("expected 1 ack request, got %d", len(srv.ackReqs))
+		// Later rounds skip wakes for this server so runAcks does not spin.
+		n, _, err = b.sendAcks(ctx)
+		if err != nil || n != 0 || len(srv.ackReqs) != 2 {
+			t.Fatalf("third sendAcks = (%d, %v), %d requests, want none sent", n, err, len(srv.ackReqs))
+		}
+	})
+
+	// A server from before wake reports decodes strictly: it refuses any
+	// request with the unknown field, with a problem document that has no
+	// bus code. Receipts owed with a wake report must still reach it.
+	t.Run("old_server_refusing_wakes_field_still_takes_receipts", func(t *testing.T) {
+		srv := &wakeReportServer{
+			fakeServer: newFakeServer(),
+			ackFn: func(req busproto.AckRequest) (busproto.AckResponse, error) {
+				if req.Wakes != nil {
+					return busproto.AckResponse{}, &client.APIError{StatusCode: 400}
+				}
+				read := []string{}
+				for _, r := range req.Read {
+					read = append(read, r.ID)
+				}
+				return busproto.AckResponse{Acked: req.IDs, Rejected: []string{}, Read: read, ReadRejected: []string{}}, nil
+			},
+		}
+		b := openBus(t, filepath.Join(t.TempDir(), "bus.db"), testConfig(srv, nil), nil)
+		now := b.cfg.Now()
+		if _, err := b.st.db.Exec(`INSERT INTO devbus_wakes(message_id,attempted_at,outcome,reason,ack) VALUES('m-deliv',?,'failed','pane_not_found','owed')`, ms(now)); err != nil {
+			t.Fatal(err)
+		}
+		env := busproto.Envelope{
+			ID: "m-deliv", ThreadID: "m-deliv", From: "sender-1", FromAgent: "claude",
+			ToSession: "target-1", ToAgent: "antigravity", Addressed: "session",
+			Sender: busproto.SenderOwn, Intent: busproto.IntentInform,
+			Body: "hi", Sent: now, ExpiresAt: now.Add(time.Hour), WakeRequested: true,
+		}
+		if err := b.st.upsertServer(ctx, b.st.db, env); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.st.db.Exec(`UPDATE devbus_messages SET state='delivered', ack='owed' WHERE id='m-deliv'`); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 5; i++ {
+			n, _, err := b.sendAcks(ctx)
+			if err != nil {
+				t.Fatalf("sendAcks round %d: %v", i, err)
+			}
+			if n == 0 {
+				break
+			}
+		}
+		var ack string
+		if err := b.st.db.QueryRow(`SELECT ack FROM devbus_messages WHERE id='m-deliv'`).Scan(&ack); err != nil || ack == "owed" {
+			t.Fatalf("delivery receipt still owed: ack=%q err=%v", ack, err)
+		}
+		if err := b.st.db.QueryRow(`SELECT ack FROM devbus_wakes WHERE message_id='m-deliv'`).Scan(&ack); err != nil || ack != "owed" {
+			t.Fatalf("wake report ack=%q err=%v, want it kept owed for an upgraded server", ack, err)
+		}
+		sent := len(srv.ackReqs)
+		if n, _, err := b.sendAcks(ctx); err != nil || n != 0 || len(srv.ackReqs) != sent {
+			t.Fatalf("after the refusal sendAcks = (%d, %v), %d requests, want none more than %d", n, err, len(srv.ackReqs), sent)
+		}
+		// The server is upgraded: it reports another version, and the wake
+		// report goes again.
+		b.mu.Lock()
+		b.wakesUnsupported.version = "older"
+		b.mu.Unlock()
+		srv.ackFn = func(req busproto.AckRequest) (busproto.AckResponse, error) {
+			return busproto.AckResponse{Acked: []string{}, Rejected: []string{}, Read: []string{}, ReadRejected: []string{}, Wakes: []string{"m-deliv"}}, nil
+		}
+		if n, _, err := b.sendAcks(ctx); err != nil || n != 1 {
+			t.Fatalf("after the upgrade sendAcks = (%d, %v), want (1, nil)", n, err)
+		}
+		if err := b.st.db.QueryRow(`SELECT ack FROM devbus_wakes WHERE message_id='m-deliv'`).Scan(&ack); err != nil || ack != "done" {
+			t.Fatalf("wake report ack=%q err=%v, want done", ack, err)
 		}
 	})
 

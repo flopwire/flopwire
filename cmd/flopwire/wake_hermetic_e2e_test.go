@@ -1,14 +1,21 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	neturl "net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -107,11 +114,56 @@ func appendFakeHarnessContext(t *testing.T, path, sid, harness, text string) {
 	record(map[string]any{"timestamp": stamp, "sessionId": sid, "cwd": "/tmp/e2e-api", "uuid": "synthetic-answer", "parentUuid": "synthetic-hook", "type": "assistant", "message": map[string]any{"id": "synthetic-answer", "role": "assistant", "model": "synthetic-no-model", "content": []any{map[string]string{"type": "text", "text": "Synthetic response; no model was called."}}, "stop_reason": "end_turn"}})
 }
 
+// beforeWakeReports puts the ack endpoint of a server released before wake
+// reports in front of the server at url: that server decoded the request
+// strictly and refused a field it did not know. It returns the URL to use
+// and a count of the requests refused.
+func beforeWakeReports(t *testing.T, url string) (string, *atomic.Int64) {
+	t.Helper()
+	target, err := neturl.Parse(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	var refused atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == busproto.PathAck {
+			raw, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Error(err)
+			}
+			var in struct {
+				Failures     []busproto.FailureAck  `json:"failures,omitempty"`
+				IDs          []string               `json:"ids"`
+				Undelivered  []string               `json:"undelivered,omitempty"`
+				SessionEnded []string               `json:"session_ended,omitempty"`
+				PushFailed   []string               `json:"push_failed,omitempty"`
+				Read         []busproto.ReadReceipt `json:"read,omitempty"`
+			}
+			d := json.NewDecoder(bytes.NewReader(raw))
+			d.DisallowUnknownFields()
+			if d.Decode(&in) != nil {
+				refused.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"type":"about:blank","title":"Bad Request","status":400,"detail":"invalid JSON body"}`+"\n")
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL, &refused
+}
+
 // These scenarios use production discovery, native wake submission, hook
 // delivery, parsing, receipts and CLI/MCP routing. Only the harness end is
 // simulated; there are no model calls, real logins or installed harnesses.
+// In server-before-wake-reports the server refuses wake reports as a
+// release before them does: every receipt must still reach it.
 func TestWakeEndToEndWithoutModels(t *testing.T) {
-	for _, mode := range []string{"local", "server"} {
+	for _, mode := range []string{"local", "server", "server-before-wake-reports"} {
 		t.Run(mode, func(t *testing.T) {
 			for _, harness := range []string{"claude", "codex"} {
 				t.Run(harness, func(t *testing.T) {
@@ -146,9 +198,13 @@ func TestWakeEndToEndWithoutModels(t *testing.T) {
 					}
 					t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 					t.Setenv("FLOPWIRE_HERMETIC_QUEUE", "1")
-					if mode == "server" {
+					var wakesRefused *atomic.Int64
+					if mode != "local" {
 						server := newAcceptServer(t)
 						enrolled := apiCall(t, server.url, server.gary, "POST", "/v1/devices", map[string]string{"name": "synthetic-native-wake", "platform": "test"})
+						if mode == "server-before-wake-reports" {
+							server.url, wakesRefused = beforeWakeReports(t, server.url)
+						}
 						if err := client.Save(client.Config{Server: server.url, Token: enrolled["token"].(string), DeviceID: enrolled["device"].(map[string]any)["id"].(string)}); err != nil {
 							t.Fatal(err)
 						}
@@ -332,7 +388,11 @@ func TestWakeEndToEndWithoutModels(t *testing.T) {
 									if m.ID != id || m.State != busproto.StateRead || m.ReadAt == nil {
 										continue
 									}
-									if id == requestID && (m.WakeOutcome != busproto.WakeOutcomeSubmitted || m.WakeReason != "" || m.WakeAt == nil) {
+									wantOutcome := busproto.WakeOutcomeSubmitted
+									if wakesRefused != nil {
+										wantOutcome = "" // the report waits on the device
+									}
+									if id == requestID && (m.WakeOutcome != wantOutcome || m.WakeReason != "" || (m.WakeAt == nil) != (wantOutcome == "")) {
 										continue
 									}
 									if id == passiveID && (m.WakeOutcome != "" || m.WakeReason != "" || m.WakeAt != nil) {
@@ -343,6 +403,10 @@ func TestWakeEndToEndWithoutModels(t *testing.T) {
 							}
 							return count == len(who.messages)
 						})
+					}
+					if wakesRefused != nil {
+						e2eWait(t, "the server to refuse a wake report", func() bool { return wakesRefused.Load() > 0 })
+						return
 					}
 					if harness == "claude" {
 						if err := os.Remove(nativePath); err != nil {
