@@ -275,10 +275,12 @@ type Bus struct {
 	localSeq           int64
 	// skewLows are the recent poll answers' lower bounds on the clocks'
 	// skew (learnSkew); the poll loop alone uses them.
-	skewLows            []time.Duration
-	wakesUnsupportedKey string
-	references          map[referenceKey]referenceSnapshot
-	referenceEpoch      uint64
+	skewLows []time.Duration
+	// wakesUnsupported names the server that refused or ignored wake
+	// reports; sendAcks sends it none while it stays the same.
+	wakesUnsupported wakesUnsupported
+	references       map[referenceKey]referenceSnapshot
+	referenceEpoch   uint64
 }
 
 // Open opens (creating) the local inbox at path.
@@ -550,3 +552,7 @@ func (b *Bus) setStatus(fn func(*Status)) {
 	defer b.mu.Unlock()
 	fn(&b.status)
 }
+
+// wakesUnsupported is a server credential and the version that server
+// reported when it did not take wake reports.
+type wakesUnsupported struct{ key, version string }

@@ -677,12 +677,14 @@ func (b *Bus) runAcks(ctx context.Context) {
 // first, then undelivered reports, then read receipts, at most
 // busproto.MaxAck entries in all, and records the answer. A read receipt
 // goes only for a message whose delivery receipt was taken: one for a
-// message in this batch goes in the next. It returns how many entries it
-// sent (0: nothing owed).
+// message in this batch goes in the next. Wake reports go in a request of
+// their own, once nothing else is owed: a server older than wake reports
+// refuses a request that carries them, and that refusal must not hold
+// back a receipt. It returns how many entries it sent (0: nothing owed).
 func (b *Bus) sendAcks(ctx context.Context) (int, string, error) {
 	srv, key := b.cfg.Connect()
 	b.mu.Lock()
-	skipWakes := b.wakesUnsupportedKey == key
+	skipWakes := b.wakesUnsupported == wakesUnsupported{key: key, version: client.ServerVersion()}
 	b.mu.Unlock()
 
 	ids, err := b.st.owed(ctx, "owed", busproto.MaxAck)
@@ -699,8 +701,8 @@ func (b *Bus) sendAcks(ctx context.Context) (int, string, error) {
 	if err == nil {
 		statuses, err = b.st.failureAcks(ctx, busproto.MaxAck-len(ids)-len(gone)-len(ended)-len(failed)-len(reads))
 	}
-	if err == nil && !skipWakes {
-		wakes, err = b.st.owedWakes(ctx, busproto.MaxAck-len(ids)-len(gone)-len(ended)-len(failed)-len(reads)-len(statuses))
+	if err == nil && !skipWakes && len(ids)+len(gone)+len(ended)+len(failed)+len(reads)+len(statuses) == 0 {
+		wakes, err = b.st.owedWakes(ctx, busproto.MaxAck)
 	}
 	if err != nil {
 		if ctx.Err() == nil {
@@ -715,15 +717,11 @@ func (b *Bus) sendAcks(ctx context.Context) (int, string, error) {
 	actx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	resp, err := srv.Ack(actx, busproto.AckRequest{IDs: ids, Undelivered: gone, SessionEnded: ended, PushFailed: failed, Read: reads, Failures: statuses, Wakes: wakes})
 	cancel()
-	if err != nil {
-		var be *busproto.Error
-		if len(wakes) > 0 && n == len(wakes) && errors.As(err, &be) && be.Code == busproto.CodeBadRequest {
-			b.mu.Lock()
-			b.wakesUnsupportedKey = key
-			b.mu.Unlock()
-			b.log.Info("devicebus: server does not support wake reports; skipping until reconnect")
-			return 0, key, nil
-		}
+	if err != nil && len(wakes) > 0 && answeredBadRequest(err) {
+		// The request held wake reports alone, so they are what the server
+		// refused: one from before wake reports rejects the unknown field.
+		b.skipWakeReports(key)
+		return 0, key, nil
 	}
 	if err == nil {
 		err = b.st.acked(ctx, resp.Acked, resp.Rejected)
@@ -746,10 +744,7 @@ func (b *Bus) sendAcks(ctx context.Context) (int, string, error) {
 	if err == nil && len(wakes) > 0 {
 		if len(resp.Wakes) == 0 && len(resp.WakeRejected) == 0 {
 			wakesIgnored = true
-			b.mu.Lock()
-			b.wakesUnsupportedKey = key
-			b.mu.Unlock()
-			b.log.Info("devicebus: server does not support wake reports; skipping until reconnect")
+			b.skipWakeReports(key)
 		} else {
 			err = b.st.wakeAcked(ctx, resp.Wakes, resp.WakeRejected)
 		}
@@ -767,6 +762,27 @@ func (b *Bus) sendAcks(ctx context.Context) (int, string, error) {
 		return n - len(wakes), key, nil
 	}
 	return n, key, nil
+}
+
+// skipWakeReports stops sending wake reports to the server behind key
+// until it reports another version: the reports stay owed, and go once
+// the server is upgraded.
+func (b *Bus) skipWakeReports(key string) {
+	b.mu.Lock()
+	b.wakesUnsupported = wakesUnsupported{key: key, version: client.ServerVersion()}
+	b.mu.Unlock()
+	b.log.Info("devicebus: server does not support wake reports; they wait for a server upgrade")
+}
+
+// answeredBadRequest reports whether the server answered 400, as a bus answer or
+// as a plain problem document: a body it cannot decode gets the latter.
+func answeredBadRequest(err error) bool {
+	var be *busproto.Error
+	if errors.As(err, &be) {
+		return be.Status == http.StatusBadRequest
+	}
+	var ae *client.APIError
+	return errors.As(err, &ae) && ae.StatusCode == http.StatusBadRequest
 }
 
 // credentialRefused reports whether the server refused the device's
