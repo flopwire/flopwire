@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.6.6](https://github.com/flopwire/flopwire/compare/v0.6.5...v0.6.6) (2026-12-21)
+
+
+### Bug Fixes
+
+* **devicebus:** keep receipts flowing when the server refuses wake reports ([#506](https://github.com/flopwire/flopwire/issues/506)) ([03bf87d](https://github.com/flopwire/flopwire/commit/03bf87d45782030465bc00eaf621ad3b81bbd930))
+
+
+### Performance Improvements
+
+* **agent:** eliminate false metadata rewrites and capture-scope lock contention ([#504](https://github.com/flopwire/flopwire/issues/504)) ([a3cc371](https://github.com/flopwire/flopwire/commit/a3cc371cd8ac99946a94e9ee53650ee6747e768e))
+
 ## [0.6.5](https://github.com/flopwire/flopwire/compare/v0.6.4...v0.6.5) (2026-12-20)
 
 
