@@ -447,6 +447,11 @@ fresh after that, and builds them for a fresh database.
 5. Check `/healthz`.
 6. Run one known provenance search.
 
+Upgrade the server before the devices. The server refuses a request that
+carries a field it does not know, so a device newer than its server can
+fail on a request that gained a field. A device older than its server is
+supported.
+
 The server shuts down cleanly on SIGTERM. It stops accepting connections and
 answers waiting message-bus polls at once. Then it waits up to 10 seconds for
 requests in flight to finish. The `flopwire` service in `compose.yaml` sets
