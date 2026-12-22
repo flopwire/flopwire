@@ -99,18 +99,52 @@ func TestBackupVerifyRestoreRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	batchedCreateFailures(t, sourceURL, objects, bucket)
+
+	restored := map[string]string{"local": dir}
 	if os.Getenv("FLOPWIRE_TEST_RESTIC") == "1" {
-		dir = offsiteRoundTrip(t, sourceURL, bucket)
+		single, batched := offsiteRoundTrip(t, sourceURL, bucket, len(manifest.Objects), func() {
+			mustExec(`INSERT INTO users(id,email,name,role,identity_type,created_at) VALUES($1,'b@example.test','B','member','human',$2)`, uuid.NewString(), now)
+		})
+		restored = map[string]string{"offsite single snapshot": single, "offsite batches": batched}
+	}
+	for name, input := range restored {
+		t.Run(name, func(t *testing.T) { restoreIntoEmptyTargets(t, sourceURL, objects, bucket, input, manifest) })
 	}
 
+	// A missing snapshot-owned object must never publish a valid backup,
+	// even when another worker can finish its copy.
+	if err = objects.RemoveObject(ctx, bucket, manifest.Objects[0].Key, minio.RemoveObjectOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	failedDir := filepath.Join(t.TempDir(), "failed-backup")
+	if _, err = Create(ctx, sourceURL, objects, bucket, failedDir, Options{EncryptedDestination: true, ObjectWorkers: 2}); err == nil {
+		t.Fatal("backup with a missing snapshot object succeeded")
+	}
+	if _, err = os.Stat(filepath.Join(failedDir, "manifest.json")); !os.IsNotExist(err) {
+		t.Fatalf("failed backup published manifest: %v", err)
+	}
+	failedState, err := os.ReadFile(filepath.Join(failedDir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state State
+	if err = json.Unmarshal(failedState, &state); err != nil || state.Status != "failed" {
+		t.Fatalf("failed backup state=%s err=%v", failedState, err)
+	}
+}
+
+func restoreIntoEmptyTargets(t *testing.T, sourceURL string, objects *minio.Client, bucket, dir string, manifest Manifest) {
+	t.Helper()
+	ctx := t.Context()
 	// A target that is not empty is refused before anything changes.
 	statePath := filepath.Join(t.TempDir(), "restore-state.json")
-	if err = Restore(ctx, sourceURL, objects, bucket, dir, statePath); err == nil {
+	if err := Restore(ctx, sourceURL, objects, bucket, dir, statePath); err == nil {
 		t.Fatal("restore into the populated source succeeded")
 	}
 	targetURL := pgtest.NewDatabase(t)
 	targetObjects, targetBucket := pgtest.NewBucket(t)
-	if err = Restore(ctx, targetURL, targetObjects, targetBucket, dir, statePath); err != nil {
+	if err := Restore(ctx, targetURL, targetObjects, targetBucket, dir, statePath); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(statePath)
@@ -159,24 +193,4 @@ func TestBackupVerifyRestoreRoundTrip(t *testing.T) {
 			t.Fatalf("restored object %s does not match its content address", entry.Key)
 		}
 	}
-	// A missing snapshot-owned object must never publish a valid backup,
-	// even when another worker can finish its copy.
-	if err = objects.RemoveObject(ctx, bucket, manifest.Objects[0].Key, minio.RemoveObjectOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	failedDir := filepath.Join(t.TempDir(), "failed-backup")
-	if _, err = Create(ctx, sourceURL, objects, bucket, failedDir, Options{EncryptedDestination: true, ObjectWorkers: 2}); err == nil {
-		t.Fatal("backup with a missing snapshot object succeeded")
-	}
-	if _, err = os.Stat(filepath.Join(failedDir, "manifest.json")); !os.IsNotExist(err) {
-		t.Fatalf("failed backup published manifest: %v", err)
-	}
-	failedState, err := os.ReadFile(filepath.Join(failedDir, "state.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = json.Unmarshal(failedState, &state); err != nil || state.Status != "failed" {
-		t.Fatalf("failed backup state=%s err=%v", failedState, err)
-	}
-
 }

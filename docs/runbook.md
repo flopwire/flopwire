@@ -507,7 +507,9 @@ The backup command takes one Postgres snapshot, lists the committed chunk
 objects from it, dumps the database from the same snapshot, and copies each
 object, checking it against its BLAKE3 content address. It holds a shared
 purge lock: uploads continue and deletion requests take effect at once, but
-the physical purge waits for the backup to finish. A backup is valid only
+the physical purge waits for the backup to finish. Message redactions can fail
+until then; see [Redactions and purges during a backup](offsite-backup.md#redactions-and-purges-during-a-backup).
+A backup is valid only
 after `manifest.json` exists and `backup-verify` succeeds.
 
 The backup command refuses to run while a message redaction still repairs

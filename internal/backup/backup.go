@@ -123,6 +123,13 @@ type Options struct {
 	// masks it on read and repairs it again from the restored work rows,
 	// but the backup itself keeps it.
 	AllowPendingRedactionRepair bool
+	// BatchBytes, when positive, bounds the object files on disk at once.
+	// Create copies one batch, calls Handoff, and continues only after the
+	// driver removed those files. The output then holds no objects at the
+	// end; the driver must have stored every batch.
+	BatchBytes int64
+	// Handoff returns nil once the batch is stored and its files are gone.
+	Handoff func(context.Context, Batch) error
 }
 
 // ErrRedactionRepairPending refuses a backup while archive_redaction_work
@@ -147,6 +154,9 @@ func Create(ctx context.Context, databaseURL string, objects *minio.Client, buck
 	if workers < 1 || workers > MaxObjectWorkers {
 		return manifest, fmt.Errorf("object workers must be between 1 and %d", MaxObjectWorkers)
 	}
+	if opts.BatchBytes < 0 || (opts.BatchBytes > 0) != (opts.Handoff != nil) {
+		return manifest, errors.New("a batched backup needs a positive byte bound and a handoff")
+	}
 	info, statErr := os.Stat(output)
 	if statErr == nil && (!info.IsDir() || directoryNotEmpty(output)) {
 		return manifest, fmt.Errorf("backup output must be a new or empty directory: %s", output)
@@ -166,6 +176,9 @@ func Create(ctx context.Context, databaseURL string, objects *minio.Client, buck
 	}
 	defer func() {
 		if err != nil {
+			if cause := context.Cause(ctx); errors.Is(cause, ErrBatchAborted) && !errors.Is(err, ErrBatchAborted) {
+				err = errors.Join(cause, err)
+			}
 			_ = os.Remove(filepath.Join(output, "manifest.json"))
 			_ = syncDir(output)
 			state.EndedAt = time.Now().UTC()
@@ -228,9 +241,28 @@ func Create(ctx context.Context, databaseURL string, objects *minio.Client, buck
 	}
 	manifest.Version, manifest.CreatedAt = manifestVersion, time.Now().UTC()
 	manifest.DatabaseFile, manifest.DatabaseSize, manifest.DatabaseSHA256 = "postgres.dump", dbSize, dbSum
-	if err = copyObjects(ctx, manifest.Objects, workers, func(ctx context.Context, entry Entry) (string, error) {
+	copyOne := func(ctx context.Context, entry Entry) (string, error) {
 		return copyObject(ctx, objects, bucket, output, entry, syncFileAndDir)
-	}); err != nil {
+	}
+	if opts.BatchBytes == 0 {
+		err = copyObjects(ctx, manifest.Objects, workers, copyOne)
+	} else {
+		err = copyBatches(ctx, output, manifest.Objects, workers, opts.BatchBytes, copyOne, func(ctx context.Context, batch Batch) error {
+			if err := opts.Handoff(ctx, batch); err != nil {
+				return err
+			}
+			// The purge lock lives as long as this session. A lost
+			// session must stop the run, not surface as a missing object.
+			if err := conn.Ping(ctx); err != nil {
+				return fmt.Errorf("purge lock session lost: %w", err)
+			}
+			return nil
+		})
+		if err == nil {
+			err = verifyDump(ctx, output, manifest)
+		}
+	}
+	if err != nil {
 		return manifest, err
 	}
 
@@ -248,14 +280,34 @@ func Create(ctx context.Context, databaseURL string, objects *minio.Client, buck
 	return manifest, nil
 }
 
-// copyObjects owns one manifest index per task. It cancels on the first failure
-// and joins every worker before returning, so Create keeps its purge lock until
-// no object writes remain and publishes the manifest only after durable copies.
-func copyObjects(ctx context.Context, entries []Entry, workers int, copy func(context.Context, Entry) (string, error)) error {
+// verifyDump reads the dump back after the last batch. Whole-backup
+// verification cannot run on the staging directory of a batched backup.
+func verifyDump(ctx context.Context, output string, manifest Manifest) error {
+	sum, size, err := fileHash(filepath.Join(output, manifest.DatabaseFile))
+	if err != nil {
+		return err
+	}
+	if sum != manifest.DatabaseSHA256 || size != manifest.DatabaseSize {
+		return errors.New("database dump verification failed")
+	}
+	return context.Cause(ctx)
+}
+
+func validateKeys(entries []Entry) error {
 	for _, entry := range entries {
 		if !safeKey(entry.Key) || filepath.ToSlash(filepath.Clean(filepath.FromSlash(entry.Key))) != entry.Key {
 			return fmt.Errorf("unsafe object key in database: %q", entry.Key)
 		}
+	}
+	return nil
+}
+
+// copyObjects owns one manifest index per task. It cancels on the first failure
+// and joins every worker before returning, so Create keeps its purge lock until
+// no object writes remain and publishes the manifest only after durable copies.
+func copyObjects(ctx context.Context, entries []Entry, workers int, copy func(context.Context, Entry) (string, error)) error {
+	if err := validateKeys(entries); err != nil {
+		return err
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -301,7 +353,7 @@ type objectDownloader interface {
 }
 
 func copyObject(ctx context.Context, objects objectDownloader, bucket, output string, entry Entry, syncTarget func(string) error) (string, error) {
-	target := filepath.Join(output, "objects", filepath.FromSlash(entry.Key))
+	target := objectPath(output, entry)
 	if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
 		return "", err
 	}
@@ -360,12 +412,8 @@ func Verify(output string) (Manifest, error) {
 			return manifest, fmt.Errorf("invalid object manifest key: %q", entry.Key)
 		}
 		seen[entry.Key] = true
-		sums, hashErr := fileSums(filepath.Join(output, "objects", filepath.FromSlash(entry.Key)), entry.RawSize)
-		if hashErr != nil {
-			return manifest, hashErr
-		}
-		if sums.sha256 != entry.SHA256 || sums.blake3 != entry.BLAKE3 || sums.size != entry.Size {
-			return manifest, fmt.Errorf("object verification failed: %s", entry.Key)
+		if err := verifyObjectFile(output, entry); err != nil {
+			return manifest, err
 		}
 	}
 	return manifest, nil
@@ -682,6 +730,9 @@ func canonicalInventory(entries []Entry) ([]Entry, error) {
 	return out, nil
 }
 func errorClass(err error) string {
+	if errors.Is(err, ErrBatchAborted) {
+		return "batch_aborted"
+	}
 	if errors.Is(err, context.Canceled) {
 		return "canceled"
 	}

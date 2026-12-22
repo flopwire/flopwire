@@ -397,8 +397,12 @@ func backupCommand(ctx context.Context, args []string) error {
 	workers := fs.Int("object-workers", backupsvc.DefaultObjectWorkers, "concurrent verified object copies (1-32)")
 	encrypted := fs.Bool("encrypted-destination", false, "acknowledge the backup destination is encrypted")
 	allowRepair := fs.Bool("allow-pending-redaction-repair", false, "take the backup even while message redactions still repair archived bytes (the backup may hold redacted text)")
+	batchBytes := fs.Int64("object-batch-bytes", 0, "hold at most this many object bytes in --output: print a JSON line per batch, then wait on stdin for \"ok <batch>\" after its files are stored elsewhere and deleted (0 copies all objects at once)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *batchBytes < 0 {
+		return errors.New("object batch bytes must not be negative")
 	}
 	if *workers < 1 || *workers > backupsvc.MaxObjectWorkers {
 		return fmt.Errorf("object workers must be between 1 and %d", backupsvc.MaxObjectWorkers)
@@ -410,7 +414,12 @@ func backupCommand(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	manifest, createErr := backupsvc.Create(ctx, mustEnv("DATABASE_URL"), objects, env("S3_BUCKET", "flopwire"), *output, backupsvc.Options{EncryptedDestination: *encrypted, AllowPendingRedactionRepair: *allowRepair, ObjectWorkers: *workers})
+	opts := backupsvc.Options{EncryptedDestination: *encrypted, AllowPendingRedactionRepair: *allowRepair, ObjectWorkers: *workers, BatchBytes: *batchBytes}
+	createCtx := ctx
+	if *batchBytes > 0 {
+		createCtx, opts.Handoff = backupsvc.BatchHandoff(ctx, os.Stdin, os.Stdout)
+	}
+	manifest, createErr := backupsvc.Create(createCtx, mustEnv("DATABASE_URL"), objects, env("S3_BUCKET", "flopwire"), *output, opts)
 	pool, err := pgxpool.New(ctx, mustEnv("DATABASE_URL"))
 	if err != nil {
 		return fmt.Errorf("record backup status: %w", err)
@@ -430,6 +439,9 @@ func backupCommand(ctx context.Context, args []string) error {
 	}
 	if createErr != nil {
 		return createErr
+	}
+	if *batchBytes > 0 {
+		return json.NewEncoder(os.Stdout).Encode(backupsvc.SummarizeBatches(manifest, *batchBytes))
 	}
 	return printJSON(manifest)
 }
