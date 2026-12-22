@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -19,19 +20,51 @@ PART_TAG = 'flopwire-part-'
 RUN_FILE = 'offsite-run.json'
 CHILD_STOP_SECONDS = 30
 CHILD_EXIT_SECONDS = 600
+INTERRUPT_SECONDS = 120
 
 
 def now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
+class Stopped(Exception):
+    """The operator or the service manager asked this run to stop."""
+
+
+@contextlib.contextmanager
+def stoppable():
+    """Turn the first SIGTERM or SIGINT into Stopped, so a stopped batched run cleans up like a failed one."""
+    def stop(*_):
+        for number in previous:
+            signal.signal(number, lambda *_: None)
+        raise Stopped('stopped by signal')
+    previous = {number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        for number in previous:
+            signal.signal(number, stop)
+        yield
+    finally:
+        for number in previous:
+            signal.signal(number, lambda *_: None)
+
+
 def run(command, phase, *, cwd=None, capture=False):
-    result = subprocess.run(command, cwd=cwd, stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, text=True)
-    if result.returncode:
+    with subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, text=True) as child:
+        try:
+            output, _ = child.communicate()
+        except BaseException:
+            # restic 0.16.4 removes its repository lock on SIGINT only.
+            child.send_signal(signal.SIGINT)
+            try:
+                child.wait(timeout=INTERRUPT_SECONDS)
+            except subprocess.TimeoutExpired:
+                child.kill()
+            raise
+    if child.returncode:
         # Child errors can contain database URLs or object names. Keep the journal private-data free.
-        raise RuntimeError(f"{phase} failed (exit {result.returncode})")
-    return result.stdout
+        raise RuntimeError(f"{phase} failed (exit {child.returncode})")
+    return output
 
 
 def write_status(path, state):
@@ -153,8 +186,8 @@ def upload_batches(command, restic, config, run_id, root, state):
                 raise RuntimeError('staged batch does not match its description')
             state['phase'] = 'upload'
             summary = upload(restic, config, [RUN_TAG + run_id, f'{PART_TAG}{number:04d}'], ['snapshot/objects'], root)
-            if summary.get('total_files_processed') != count:
-                raise RuntimeError('uploaded part does not hold every file of its batch')
+            if summary.get('total_files_processed') != count or summary.get('total_bytes_processed') != size:
+                raise RuntimeError('uploaded part does not hold every byte of its batch')
             parts.append({'part': number, 'snapshot_id': full_id(summary), 'objects': count, 'bytes': size})
             remove_files(files)
             state['phase'] = 'backup'
@@ -185,17 +218,28 @@ def list_run(restic, run_id):
 
 
 def check_run(snapshots, run_id, final_id, parts):
-    """Require exactly the recorded parts and final snapshot, each with its own tags."""
-    expected = {p['snapshot_id']: {RUN_TAG + run_id, f"{PART_TAG}{p['part']:04d}"} for p in parts}
-    expected[final_id] = {'flopwire', RUN_TAG + run_id}
-    found = {s['id']: set(s.get('tags') or []) for s in snapshots}
-    if len(expected) != len(parts) + 1 or [p['part'] for p in parts] != list(range(1, len(parts) + 1)):
+    """Require exactly the recorded parts and the final snapshot. Return the part ids in this repository.
+
+    restic copy and restic tag give a snapshot a new id and record its first id as original."""
+    if [p['part'] for p in parts] != list(range(1, len(parts) + 1)) or len({p['snapshot_id'] for p in parts}) != len(parts):
         raise RuntimeError('backup run record is inconsistent')
-    missing = len(expected.keys() - found.keys())
+    found = {s['id']: s for s in snapshots}
+    wanted = [(p['snapshot_id'], f"{PART_TAG}{p['part']:04d}") for p in parts] + [(final_id, 'flopwire')]
+    matches = [[i for i, s in found.items() if recorded in (i, s.get('original'))] for recorded, _ in wanted]
+    missing = sum(not m for m in matches)
     if missing:
-        raise RuntimeError(f'backup run is incomplete: {missing} of {len(expected)} snapshots are missing')
-    if found != expected:
+        raise RuntimeError(f'backup run is incomplete: {missing} of {len(wanted)} snapshots are missing')
+    if any(len(m) > 1 for m in matches):
+        raise RuntimeError('backup run is ambiguous: the repository holds a snapshot and its copy')
+    ids = [m[0] for m in matches]
+    if len(set(ids)) != len(ids) or set(ids) != found.keys():
         raise RuntimeError('backup run holds snapshots that do not belong to it')
+    for snapshot_id, (_, role) in zip(ids, wanted):
+        # Tags that an operator added do not matter.
+        tags = {t for t in found[snapshot_id].get('tags') or [] if t == 'flopwire' or t.startswith((RUN_TAG, PART_TAG))}
+        if tags != {RUN_TAG + run_id, role}:
+            raise RuntimeError('backup run holds snapshots that do not belong to it')
+    return ids[:-1]
 
 
 def archive_batches(command, restic, config, recovery, mapped, root, state):
@@ -264,14 +308,24 @@ def archive(config):
         state.update(status='running', started_at=now(), phase='backup')
         write_status(status_path, state)
         try:
-            archive_run = archive_single if batch_bytes is None else archive_batches
-            recovery_point = archive_run(command, restic, config, recovery, mapped, root, state)
+            if batch_bytes is None:
+                # No signal handling: a containerized backup command can outlive its client
+                # and keep writing, so a stopped run must leave its directory for inspection.
+                recovery_point = archive_single(command, restic, config, recovery, mapped, root, state)
+            else:
+                with stoppable():
+                    recovery_point = archive_batches(command, restic, config, recovery, mapped, root, state)
             for key in ('run_id', 'part_snapshot_ids'):
                 state.pop(key, None)
             state.update(recovery_point, status='complete', phase='complete', last_success=now())
             state.pop('error', None)
         except Exception as error:
             state.update(status='failed', error=str(error))
+            if isinstance(error, Stopped):
+                # A restic stopped as it starts can leave its lock, which fails every later
+                # check. unlock removes only locks whose process is gone.
+                with contextlib.suppress(Exception):
+                    run(restic + ['unlock'], 'unlock')
             raise
         finally:
             state['finished_at'] = now()
@@ -301,16 +355,17 @@ def restore(config, snapshot_id, target):
         record = json.loads(run(restic + ['dump', final_id, f'/snapshot/{RUN_FILE}'], 'read-run-record', capture=True))
         if record.get('version') != 1 or run_ids != [record.get('run_id')]:
             raise RuntimeError('backup run record does not match its snapshot')
-        parts = record['parts']
-        check_run(list_run(restic, run_ids[0]), run_ids[0], final_id, parts)
+        parts = check_run(list_run(restic, run_ids[0]), run_ids[0], final_id, record['parts'])
     # The final snapshot holds manifest.json. Restoring it last keeps an interrupted restore invalid.
-    for part in [p['snapshot_id'] for p in parts] + [final_id]:
+    for part in parts + [final_id]:
         run(restic + ['restore', part, '--target', str(target), '--verify'], 'restore')
     objects = target / 'snapshot' / 'objects'
     manifest = json.loads((target / 'snapshot' / 'manifest.json').read_text())
     if {str(path.relative_to(objects)): size for path, size in object_files(objects)} != {e['key']: e['size'] for e in manifest['objects'] or []}:
         raise RuntimeError('restored objects do not match the manifest')
-    print(json.dumps({'status': 'restored', 'snapshot_id': final_id, 'parts': len(parts), 'input': str(target / 'snapshot')}))
+    # Names and sizes match. Only backup-verify checks the content of every object and the dump.
+    print(json.dumps({'status': 'restored-unverified', 'snapshot_id': final_id, 'parts': len(parts), 'input': str(target / 'snapshot'),
+                      'next': 'this recovery is unproven until flopwire backup-verify --input passes on it'}))
 
 
 def check_age(config, hours):

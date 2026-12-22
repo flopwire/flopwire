@@ -7,8 +7,11 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -96,10 +99,8 @@ class ArchiveTests(unittest.TestCase):
         self.assertFalse(self.calls)
 
     def test_incomplete_restic_snapshot_is_failure(self):
-        result = type('Result', (), {'returncode': 3, 'stdout': '{"message_type":"summary"}'})()
-        with patch.object(job.subprocess, 'run', return_value=result):
-            with self.assertRaisesRegex(RuntimeError, 'exit 3'):
-                job.run(['restic', 'backup'], 'upload', capture=True)
+        with self.assertRaisesRegex(RuntimeError, 'exit 3'):
+            job.run(['sh', '-c', 'echo "{}"; exit 3'], 'upload', capture=True)
 
     def test_age_check_rejects_stale_and_failed_backups(self):
         status = self.root / 'status.json'
@@ -191,7 +192,7 @@ if mode == 'late-failure':
 
 # Stands in for restic: a directory per snapshot, and the staged object bytes seen by each upload.
 FAKE_RESTIC = """
-import hashlib, json, os, shutil, sys
+import hashlib, json, os, shutil, signal, sys, time
 from pathlib import Path
 base, command, args = Path(sys.argv[1]), sys.argv[2], sys.argv[3:]
 repo = base / 'repo'
@@ -210,6 +211,13 @@ if command == 'backup':
     if (base / 'fail-upload').exists() and int((base / 'fail-upload').read_text()) == number:
         sys.stderr.write('private transcript path')
         sys.exit(3)
+    if (base / 'hang-upload').exists() and int((base / 'hang-upload').read_text()) == number:
+        def interrupted(*_):
+            (base / 'interrupted').touch()
+            sys.exit(130)
+        signal.signal(signal.SIGINT, interrupted)
+        (base / 'hanging').touch()
+        time.sleep(60)
     paths = args[args.index('--') + 1:]
     staged = sum(p.stat().st_size for p in Path('snapshot/objects').rglob('*') if p.is_file())
     with (base / 'staged').open('a') as out:
@@ -219,10 +227,13 @@ if command == 'backup':
     for path in paths:
         if Path(path).is_dir():
             shutil.copytree(path, tree / path)
-    files = sum(p.is_file() for p in tree.rglob('*'))
+    files = [p.stat().st_size for p in tree.rglob('*') if p.is_file()]
     tags = [args[i + 1] for i, v in enumerate(args[:args.index('--')]) if v == '--tag']
     (repo / snapshot / 'meta').write_text(json.dumps({'id': snapshot, 'tags': tags, 'paths': paths}))
-    print(json.dumps({'message_type': 'summary', 'snapshot_id': snapshot, 'total_files_processed': files}))
+    print(json.dumps({'message_type': 'summary', 'snapshot_id': snapshot, 'total_files_processed': len(files),
+                      'total_bytes_processed': sum(files) - (base / 'short-upload').exists()}))
+elif command == 'unlock':
+    pass
 elif command == 'check':
     sys.exit((base / 'fail-check').exists())
 elif command == 'snapshots':
@@ -310,6 +321,86 @@ class BatchTests(unittest.TestCase):
         self.assertFalse((self.root / 'snapshot').exists())
         argv = json.loads((self.base / 'argv').read_text())
         self.assertEqual(argv[argv.index('--object-batch-bytes') + 1], '4')
+
+    def test_part_with_missing_bytes_is_failure(self):
+        (self.base / 'short-upload').touch()
+        self.fails('does not hold every byte')
+
+    def stop(self, ready):
+        """Start the real script, stop it with SIGTERM once ready exists, and return its status."""
+        config = self.base / 'config.json'
+        config.write_text(json.dumps(self.config))
+        with subprocess.Popen([sys.executable, job.__file__, '--config', str(config)], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE, text=True) as script:
+            deadline = time.monotonic() + 30
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            script.send_signal(signal.SIGTERM)
+            _, stderr = script.communicate(timeout=60)
+        self.assertEqual((script.returncode, stderr), (1, 'offsite backup: stopped by signal\n'))
+        self.assertFalse((self.root / 'snapshot').exists())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((self.base / 'pid').read_text()), 0)
+        return self.status()
+
+    def test_stop_during_an_upload_cleans_up_and_the_next_run_succeeds(self):
+        (self.base / 'hang-upload').write_text('2')
+        state = self.stop(self.base / 'hanging')
+        self.assertEqual((state['status'], state['phase'], state['error']), ('failed', 'upload', 'stopped by signal'))
+        self.assertNotIn('last_success', state)
+        self.assertTrue((self.base / 'interrupted').exists())
+        self.assertEqual((self.base / 'aborted').read_text(), '')
+        self.assertEqual(self.calls(), ['backup', 'backup', 'unlock'])
+        (self.base / 'hang-upload').unlink()
+        self.execute()
+        self.assertEqual(self.status()['status'], 'complete')
+
+    def copy_repository(self):
+        """Give every snapshot a new id and record the old one, as restic copy does."""
+        for meta in (self.base / 'repo').glob('*/meta'):
+            snapshot = json.loads(meta.read_text())
+            copied = 'c' + snapshot['id'][1:]
+            meta.write_text(json.dumps({**snapshot, 'id': copied, 'original': snapshot['id'], 'tags': snapshot['tags'] + ['extra']}))
+            meta.parent.rename(meta.parent.with_name(copied))
+            if 'flopwire' in snapshot['tags']:
+                final = copied
+        return final
+
+    def test_restore_follows_original_ids_in_a_copied_repository(self):
+        self.execute()
+        kept = self.base / 'repo' / self.status()['part_snapshot_ids'][0]
+        shutil.copytree(kept, self.base / 'kept')
+        final = self.copy_repository()
+        (self.base / 'kept').rename(kept)
+        with self.assertRaisesRegex(RuntimeError, 'ambiguous'):
+            self.restore(final)
+        shutil.rmtree(kept)
+        self.restore(final)
+        self.assertEqual(len(list((self.target / 'snapshot' / 'objects').rglob('object'))), 3)
+
+    def test_check_run_refuses_inconsistent_runs(self):
+        tag = 'flopwire-run-r'
+        final = {'id': 'f', 'tags': ['flopwire', tag]}
+        one, two = ({'id': str(n), 'tags': [tag, f'flopwire-part-000{n}']} for n in (1, 2))
+        parts = [{'part': 1, 'snapshot_id': '1'}, {'part': 2, 'snapshot_id': '2'}]
+        self.assertEqual(job.check_run([two, final, one], 'r', 'f', parts), ['1', '2'])
+        copied = {**one, 'id': 'c', 'original': '1'}
+        self.assertEqual(job.check_run([two, final, copied], 'r', 'f', parts), ['c', '2'])
+        for name, snapshots, record, message in [
+            ('missing part', [final, one], parts, 'missing'),
+            ('missing final', [one, two], parts, 'missing'),
+            ('extra part', [final, one, two, {'id': '3', 'tags': [tag, 'flopwire-part-0003']}], parts, 'do not belong'),
+            ('part and its copy', [final, one, two, copied], parts, 'ambiguous'),
+            ('two copies', [final, two, copied, {**copied, 'id': 'd'}], parts, 'ambiguous'),
+            ('swapped parts', [final, one, two], [{'part': 1, 'snapshot_id': '2'}, {'part': 2, 'snapshot_id': '1'}], 'do not belong'),
+            ('one snapshot for two parts', [final, {**one, 'original': '2'}], parts, 'do not belong'),
+            ('part of another run', [final, one, {**two, 'tags': ['flopwire-run-q', 'flopwire-part-0002']}], parts, 'do not belong'),
+            ('part marked final', [final, one, {**two, 'tags': two['tags'] + ['flopwire']}], parts, 'do not belong'),
+            ('repeated id in record', [final, one], [parts[0], {'part': 2, 'snapshot_id': '1'}], 'inconsistent'),
+            ('gap in record', [final, two], [parts[1]], 'inconsistent'),
+        ]:
+            with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, message):
+                job.check_run(snapshots, 'r', 'f', record)
 
     def test_zero_objects_need_only_the_final_snapshot(self):
         self.mode(count=0)

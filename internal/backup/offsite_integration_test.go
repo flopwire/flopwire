@@ -5,8 +5,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // Exercise the operator script with real pg_dump, object storage and restic.
@@ -127,5 +132,165 @@ func offsiteRoundTrip(t *testing.T, databaseURL, bucket string, objects int, cha
 	}
 	single = fetch("single", func(target string) { run("restic", "restore", singleID, "--target", target, "--verify") })
 	batched = fetch("batched", func(target string) { run("python3", script, "--restore", batchedID, "--target", target) })
+
+	repository := filepath.Join(work, "repository")
+	inRepository := func(path string, extra ...string) func(wantFailure string, name string, args ...string) []byte {
+		return func(wantFailure, name string, args ...string) []byte {
+			t.Helper()
+			cmd := exec.Command(name, args...)
+			cmd.Env = append(slices.Clone(env), append([]string{"RESTIC_REPOSITORY=" + path}, extra...)...)
+			output, err := cmd.CombinedOutput()
+			if (err != nil) != (wantFailure != "") || !strings.Contains(string(output), wantFailure) {
+				t.Fatalf("%s: err=%v, want failure %q: %s", name, err, wantFailure, output)
+			}
+			return output
+		}
+	}
+	type snapshot struct {
+		ID       string   `json:"id"`
+		Original string   `json:"original"`
+		Tags     []string `json:"tags"`
+	}
+	list := func(raw []byte) (snapshots []snapshot) {
+		t.Helper()
+		if err := json.Unmarshal(raw, &snapshots); err != nil {
+			t.Fatal(err)
+		}
+		return snapshots
+	}
+
+	// A replica made by restic copy has new snapshot ids and restores.
+	replicaPath := filepath.Join(work, "replica")
+	replica := inRepository(replicaPath)
+	replica("", "restic", "init")
+	inRepository(replicaPath, "RESTIC_FROM_REPOSITORY="+repository, "RESTIC_FROM_PASSWORD=synthetic-restic-test-password")("", "restic", "copy")
+	replicaID := ""
+	for _, s := range list(replica("", "restic", "snapshots", "--json")) {
+		if s.Original == batchedID {
+			replicaID = s.ID
+		}
+	}
+	if replicaID == "" || replicaID == batchedID {
+		t.Fatalf("replica id=%q", replicaID)
+	}
+	fetch("from-replica", func(target string) {
+		replica("", "python3", script, "--restore", replicaID, "--target", target)
+	})
+
+	forget := func(name string, args ...string) (func(string, string, ...string) []byte, []snapshot) {
+		t.Helper()
+		path := filepath.Join(work, name)
+		if err := os.CopyFS(path, os.DirFS(repository)); err != nil {
+			t.Fatal(err)
+		}
+		in := inRepository(path)
+		in("", "restic", append([]string{"forget", "--prune"}, args...)...)
+		return in, list(in("", "restic", "snapshots", "--json"))
+	}
+	var runTag, otherFinal string
+	var runIDs []string
+	all := list(run("restic", "snapshots", "--json"))
+	for _, s := range all {
+		if s.ID == batchedID {
+			runTag = s.Tags[slices.IndexFunc(s.Tags, func(tag string) bool { return strings.HasPrefix(tag, "flopwire-run-") })]
+		}
+	}
+	for _, s := range all {
+		if slices.Contains(s.Tags, runTag) {
+			runIDs = append(runIDs, s.ID)
+		} else if slices.Contains(s.Tags, "flopwire") && len(s.Tags) == 2 {
+			otherFinal = s.ID
+		}
+	}
+
+	// Default grouping keeps a final snapshot and drops its parts.
+	pruned, left := forget("default-grouping", "--keep-last", "1")
+	if !slices.ContainsFunc(left, func(s snapshot) bool { return s.ID == otherFinal }) {
+		t.Fatalf("final snapshot is gone, so the test proves nothing: %+v", left)
+	}
+	refused := filepath.Join(work, "refused")
+	if err := os.Mkdir(refused, 0700); err != nil {
+		t.Fatal(err)
+	}
+	pruned("snapshots are missing", "python3", script, "--restore", otherFinal, "--target", refused)
+	if entries, err := os.ReadDir(refused); err != nil || len(entries) != 0 {
+		t.Fatalf("refused restore wrote files: %v %v", entries, err)
+	}
+
+	// Tag grouping keeps every batched run whole, because each snapshot is its
+	// own group. Only the older of the two single-snapshot backups goes.
+	if _, left := forget("tag-grouping", "--keep-last", "1", "--group-by", "tags"); len(left) != len(all)-1 {
+		t.Fatalf("tag grouping left %d of %d snapshots", len(left), len(all))
+	}
+
+	// Removing every id of one run leaves the other run restorable.
+	removed, left := forget("one-run-removed", runIDs...)
+	if len(runIDs) != objects+1 || len(left) != len(all)-len(runIDs) {
+		t.Fatalf("removed %d ids, %d of %d snapshots left", len(runIDs), len(left), len(all))
+	}
+	removed("", "restic", "check", "--read-data")
+	fetch("after-removal", func(target string) {
+		removed("", "python3", script, "--restore", otherFinal, "--target", target)
+	})
+
+	stopDuringUpload(t, script, stage, binary, databaseURL, env)
 	return single, batched
+}
+
+// stopDuringUpload stops the script as the service manager does. The purge
+// lock must be free and the staging clean, so redactions and the next run work.
+func stopDuringUpload(t *testing.T, script, stage, binary, databaseURL string, env []string) {
+	t.Helper()
+	work := t.TempDir()
+	marker, configPath := filepath.Join(work, "uploading"), filepath.Join(work, "config.json")
+	raw, _ := json.Marshal(map[string]any{"encrypted_staging": true, "staging_dir": stage, "flopwire_command": []string{binary},
+		"object_batch_bytes": 1, "restic_command": []string{"sh", "-c", `touch "$0"; exec sleep 120`, marker}})
+	if err := os.WriteFile(configPath, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := pgx.Connect(t.Context(), databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(t.Context())
+	purgeLockFree := func() (free bool) {
+		t.Helper()
+		if err := conn.QueryRow(t.Context(), `SELECT pg_try_advisory_lock($1)`, purgeLockID).Scan(&free); err != nil {
+			t.Fatal(err)
+		}
+		return free
+	}
+	cmd := exec.Command("python3", script, "--config", configPath)
+	cmd.Env = env
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(20 * time.Millisecond) {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = cmd.Process.Kill()
+			t.Fatal("upload did not start")
+		}
+	}
+	if purgeLockFree() {
+		t.Error("purge lock is free during an upload")
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err == nil {
+		t.Error("stopped run reported success")
+	}
+	if !purgeLockFree() {
+		t.Error("stopped run left the purge lock held")
+	}
+	status, err := os.ReadFile(filepath.Join(stage, "status.json"))
+	if err != nil || !strings.Contains(string(status), `"stopped by signal"`) || !strings.Contains(string(status), `"failed"`) {
+		t.Errorf("status %s: %v", status, err)
+	}
+	if _, err := os.Stat(filepath.Join(stage, "snapshot")); !os.IsNotExist(err) {
+		t.Error("stopped run left its staging directory")
+	}
 }

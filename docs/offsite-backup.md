@@ -40,8 +40,10 @@ A batched run works as follows:
 6. The script checks the repository and requires every part to be listed.
    Only then does `status.json` name the new recovery point.
 
-If the script stops, the closed input makes the backup command abort without a
-manifest, also inside a container. `flopwire_command` must pass standard input
+If the script stops before the last batch is acknowledged, the closed input
+makes the backup command abort without a manifest, also inside a container. A
+stop after the final dump check can leave a complete local manifest. It is never
+uploaded, and no snapshot of that run carries the `flopwire` tag. `flopwire_command` must pass standard input
 through and must not allocate a terminal. `docker compose run -T` does both.
 `docker run` needs `-i`.
 
@@ -49,6 +51,59 @@ All snapshots of a run carry the tag `flopwire-run-<run id>`. Parts also carry
 `flopwire-part-<number>`. Only the final snapshot carries `flopwire`. A failed
 run can leave parts behind. They are not recovery points, and the next run
 reuses their content.
+
+## Redactions and purges during a backup
+
+The backup command holds the shared purge lock until it exits. In a batched run
+that includes every batch upload, but not the upload of the final snapshot.
+During that time:
+
+- Conversation deletions are accepted, and their physical purge waits.
+- The deletion worker queues for the exclusive lock every second, even with no
+  deletion to do. Postgres then refuses new shared requests, so a server message
+  redaction fails with `archive changed during rewrite; retry`. Nothing is
+  redacted, and a retry fails until the backup command exits.
+
+To redact urgently during a batched run:
+
+1. Run `systemctl stop flopwire-backup.service`.
+2. Check that `status.json` has the status `failed` and the error
+   `stopped by signal`, and that the staging directory holds no `snapshot`.
+3. Run the redaction. If it reports the same error, run it again.
+4. Run `systemctl start flopwire-backup.service`. The new run reuses the
+   content that is already in the repository.
+
+The script handles SIGTERM and SIGINT in a batched run. It interrupts restic,
+closes the backup command's input, waits for both, removes its staging
+directory, and runs `restic unlock`, which removes stale repository locks only.
+The service unit sets `KillMode=mixed` so that the script stops its children in
+this order.
+
+Without `object_batch_bytes`, stopping the service does not stop a backup
+command that runs in a container. Stop that container with `docker stop`, then
+remove the leftover `snapshot` directory.
+
+## Retention and replicas
+
+The job never removes snapshots. Do not run `restic forget` with a retention
+policy on batched runs. With the default grouping by host and paths, a policy
+such as `--keep-daily 7` keeps final snapshots and removes most of their parts.
+Those recovery points cannot be restored. `--group-by tags` keeps every batched
+run whole, but only because each snapshot is then its own group: it never
+removes an old run.
+
+Remove old runs one at a time:
+
+1. List the run with `restic snapshots --tag flopwire-run-RUN_ID`. It shows
+   every part and one snapshot tagged `flopwire`.
+2. Remove all of them in one command:
+   `restic forget --prune SNAPSHOT_ID SNAPSHOT_ID ...`.
+3. Restore a remaining recovery point as in the [recovery drill](#recovery-drill).
+
+`restic copy` gives each snapshot a new id. Copy all snapshots of a run.
+`--restore` finds the parts through the original ids that restic records. Pass
+it the id that the replica lists for the final snapshot, not the id in
+`status.json`.
 
 ## Provision
 
@@ -203,7 +258,9 @@ The `flopwire` tag lists recovery points only. `--restore` accepts a batched or
 a single-snapshot recovery point. For a batched run it reads
 `offsite-run.json`, requires exactly the listed parts, restores them into the
 one target, restores the final snapshot last, and compares the object files
-with the manifest. It fails when a part is missing or belongs to another run.
+with the manifest. It fails when a part is missing, duplicated or belongs to another run.
+A successful `--restore` prints `restored-unverified`: names and sizes match,
+but the recovery is unproven until `flopwire backup-verify` passes.
 The target must be empty and private. After a failure, empty it and start
 again. The command needs the restic variables and no config file; pass
 `--config` to use its `restic_command`. A plain `restic restore` is enough for a
@@ -240,6 +297,8 @@ This runs the actual script twice without batches and twice with one object per
 batch, in one repository. It checks that every recovery point and part remains
 and that the batched run stores no object again. It then reads all repository
 bytes, retrieves the first run of each mode after staging cleanup, and restores
-their databases and objects into empty test targets. Its repository is
+their databases and objects into empty test targets. It also restores from a
+`restic copy` replica, applies retention policies, removes one whole run, and
+stops a run during an upload. Its repository is
 local and its data is synthetic; this does not test B2 connectivity or the
 production server's scheduler.
