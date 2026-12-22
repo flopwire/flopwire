@@ -244,7 +244,7 @@ func stopDuringUpload(t *testing.T, script, stage, binary, databaseURL string, e
 	work := t.TempDir()
 	marker, configPath := filepath.Join(work, "uploading"), filepath.Join(work, "config.json")
 	raw, _ := json.Marshal(map[string]any{"encrypted_staging": true, "staging_dir": stage, "flopwire_command": []string{binary},
-		"object_batch_bytes": 1, "restic_command": []string{"sh", "-c", `touch "$0"; exec sleep 120`, marker}})
+		"object_batch_bytes": 1, "restic_command": []string{"sh", "-c", `[ "$1" = backup ] || exec restic "$@"; touch "$0"; exec sleep 120`, marker}})
 	if err := os.WriteFile(configPath, raw, 0600); err != nil {
 		t.Fatal(err)
 	}

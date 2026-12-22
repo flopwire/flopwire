@@ -43,7 +43,9 @@ A batched run works as follows:
 If the script stops before the last batch is acknowledged, the closed input
 makes the backup command abort without a manifest, also inside a container. A
 stop after the final dump check can leave a complete local manifest. It is never
-uploaded, and no snapshot of that run carries the `flopwire` tag. `flopwire_command` must pass standard input
+uploaded. Until the final upload finishes, no snapshot of the run carries the
+`flopwire` tag. A stop after that, but before the repository check ends, can
+leave a tagged snapshot that `status.json` does not name. `flopwire_command` must pass standard input
 through and must not allocate a terminal. `docker compose run -T` does both.
 `docker run` needs `-i`.
 
@@ -74,14 +76,22 @@ To redact urgently during a batched run:
    content that is already in the repository.
 
 The script handles SIGTERM and SIGINT in a batched run. It interrupts restic,
-closes the backup command's input, waits for both, removes its staging
-directory, and runs `restic unlock`, which removes stale repository locks only.
-The service unit sets `KillMode=mixed` so that the script stops its children in
-this order.
+closes the backup command's input, and waits for both. It writes the failed
+status and removes its staging directory. Then it runs `restic unlock` for at
+most 30 seconds, which removes stale repository locks only. Each wait has a
+limit, and together they stay under three minutes. If the repository was not
+reachable during the stop and a later run fails at `verify-remote`, run
+`restic unlock`.
 
-Without `object_batch_bytes`, stopping the service does not stop a backup
-command that runs in a container. Stop that container with `docker stop`, then
-remove the leftover `snapshot` directory.
+The `batches.conf` drop-in sets `KillMode=mixed`, so that only the script gets
+the signal and can stop its children in this order. It also allows five minutes
+for the stop.
+
+Without `object_batch_bytes`, the script does not handle a stop: systemd
+signals every process in the unit. It is not verified that this ends a backup
+command in a container. After such a stop, check that the backup container is
+gone before you rely on the purge lock being free. Then inspect and remove a
+leftover `snapshot` directory.
 
 ## Retention and replicas
 
@@ -147,7 +157,11 @@ manager. Losing the password makes the repository unrecoverable.
 5. Run `restic init` once, then run the script with `--config` and perform
    the recovery drill below before enabling the timer.
 6. Install `deploy/systemd/flopwire-backup.service` and
-   `deploy/systemd/flopwire-backup.timer` in `/etc/systemd/system`, then run:
+   `deploy/systemd/flopwire-backup.timer` in `/etc/systemd/system`. If the
+   config sets `object_batch_bytes`, as the example does, also install
+   `deploy/systemd/flopwire-backup.service.d/batches.conf` in
+   `/etc/systemd/system/flopwire-backup.service.d`. Do not install it without
+   that key. Then run:
 
    ```sh
    systemctl daemon-reload

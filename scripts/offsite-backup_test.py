@@ -233,7 +233,12 @@ if command == 'backup':
     print(json.dumps({'message_type': 'summary', 'snapshot_id': snapshot, 'total_files_processed': len(files),
                       'total_bytes_processed': sum(files) - (base / 'short-upload').exists()}))
 elif command == 'unlock':
-    pass
+    state = json.loads((base / 'stage' / 'status.json').read_text())
+    (base / 'unlock').write_text(json.dumps([os.getpid(), state['status'], (base / 'stage' / 'snapshot').exists()]))
+    if (base / 'hang-unlock').exists():
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        time.sleep(60)
 elif command == 'check':
     sys.exit((base / 'fail-check').exists())
 elif command == 'snapshots':
@@ -261,9 +266,6 @@ class BatchTests(unittest.TestCase):
         self.config = {'encrypted_staging': True, 'staging_dir': str(self.root), 'object_batch_bytes': 4,
                        'restic_command': [sys.executable, str(self.base / 'restic.py'), str(self.base)]}
         self.mode()
-        stop = patch.object(job, 'CHILD_STOP_SECONDS', 20)
-        stop.start()
-        self.addCleanup(stop.stop)
 
     def mode(self, name='normal', count=3):
         self.config['flopwire_command'] = [sys.executable, str(self.base / 'flopwire.py'), str(self.base), name, str(count)]
@@ -327,16 +329,18 @@ class BatchTests(unittest.TestCase):
         self.fails('does not hold every byte')
 
     def stop(self, ready):
-        """Start the real script, stop it with SIGTERM once ready exists, and return its status."""
+        """Start the script, stop it with SIGTERM once ready exists, and return its status."""
+        program = ('import importlib.util, sys; spec = importlib.util.spec_from_file_location("offsite", sys.argv.pop(1)); '
+                   'job = importlib.util.module_from_spec(spec); spec.loader.exec_module(job); job.UNLOCK_SECONDS = 2; sys.exit(job.main())')
         config = self.base / 'config.json'
         config.write_text(json.dumps(self.config))
-        with subprocess.Popen([sys.executable, job.__file__, '--config', str(config)], stdout=subprocess.DEVNULL,
+        with subprocess.Popen([sys.executable, '-c', program, job.__file__, '--config', str(config)], stdout=subprocess.DEVNULL,
                               stderr=subprocess.PIPE, text=True) as script:
             deadline = time.monotonic() + 30
             while not ready.exists() and time.monotonic() < deadline:
                 time.sleep(0.02)
             script.send_signal(signal.SIGTERM)
-            _, stderr = script.communicate(timeout=60)
+            _, stderr = script.communicate(timeout=30)
         self.assertEqual((script.returncode, stderr), (1, 'offsite backup: stopped by signal\n'))
         self.assertFalse((self.root / 'snapshot').exists())
         with self.assertRaises(ProcessLookupError):
@@ -354,6 +358,45 @@ class BatchTests(unittest.TestCase):
         (self.base / 'hang-upload').unlink()
         self.execute()
         self.assertEqual(self.status()['status'], 'complete')
+
+    def test_stop_with_an_unreachable_repository_is_bounded_and_the_next_run_starts(self):
+        (self.base / 'hang-upload').write_text('2')
+        (self.base / 'hang-unlock').touch()
+        state = self.stop(self.base / 'hanging')
+        self.assertEqual((state['status'], state['error']), ('failed', 'stopped by signal'))
+        unlock, status_then, staging_then = json.loads((self.base / 'unlock').read_text())
+        self.assertEqual((status_then, staging_then), ('failed', False))
+        with self.assertRaises(ProcessLookupError):
+            os.kill(unlock, 0)
+        (self.base / 'hang-upload').unlink()
+        self.execute()
+        self.assertEqual(self.status()['status'], 'complete')
+
+    def test_stop_budget_fits_the_service_timeout(self):
+        dropin = Path(job.__file__).parent.parent / 'deploy/systemd/flopwire-backup.service.d/batches.conf'
+        self.assertIn('TimeoutStopSec=5min', dropin.read_text())
+        self.assertLessEqual(job.INTERRUPT_SECONDS + 3 * job.CHILD_STOP_SECONDS + job.UNLOCK_SECONDS, 150)
+
+    def test_without_batches_signals_keep_their_default_effect(self):
+        del self.config['object_batch_bytes']
+        config = self.base / 'config.json'
+        self.config['flopwire_command'] = ['sh', '-c', 'mkdir "$0"; exec sleep 60', str(self.root / 'snapshot')]
+        config.write_text(json.dumps(self.config))
+        for number, code in ((signal.SIGTERM, -signal.SIGTERM), (signal.SIGINT, -signal.SIGINT)):
+            with self.subTest(signal=number), subprocess.Popen([sys.executable, job.__file__, '--config', str(config)],
+                                                              stderr=subprocess.DEVNULL, start_new_session=True) as script:
+                try:
+                    deadline = time.monotonic() + 20
+                    while not (self.root / 'snapshot').exists() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    script.send_signal(number)
+                    self.assertEqual(script.wait(timeout=20), code)
+                finally:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(script.pid, signal.SIGKILL)
+                # As before batches: SIGTERM leaves the directory, Ctrl-C removes it.
+                self.assertEqual((self.root / 'snapshot').exists(), number == signal.SIGTERM)
+                shutil.rmtree(self.root / 'snapshot', ignore_errors=True)
 
     def copy_repository(self):
         """Give every snapshot a new id and record the old one, as restic copy does."""

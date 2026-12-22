@@ -18,9 +18,12 @@ import uuid
 RUN_TAG = 'flopwire-run-'
 PART_TAG = 'flopwire-part-'
 RUN_FILE = 'offsite-run.json'
-CHILD_STOP_SECONDS = 30
 CHILD_EXIT_SECONDS = 600
-INTERRUPT_SECONDS = 120
+# A stop takes at most INTERRUPT + 3 * CHILD_STOP + UNLOCK seconds plus file removal.
+# Keep that well inside TimeoutStopSec in flopwire-backup.service.d/batches.conf.
+INTERRUPT_SECONDS = 45
+CHILD_STOP_SECONDS = 20
+UNLOCK_SECONDS = 30
 
 
 def now():
@@ -48,18 +51,21 @@ def stoppable():
             signal.signal(number, lambda *_: None)
 
 
-def run(command, phase, *, cwd=None, capture=False):
+def run(command, phase, *, cwd=None, capture=False, timeout=None):
     with subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL, text=True) as child:
         try:
-            output, _ = child.communicate()
-        except BaseException:
+            output, _ = child.communicate(timeout=timeout)
+        except Stopped:
             # restic 0.16.4 removes its repository lock on SIGINT only.
             child.send_signal(signal.SIGINT)
             try:
                 child.wait(timeout=INTERRUPT_SECONDS)
             except subprocess.TimeoutExpired:
                 child.kill()
+            raise
+        except BaseException:
+            child.kill()  # As subprocess.run does. Leaving the block reaps the child.
             raise
     if child.returncode:
         # Child errors can contain database URLs or object names. Keep the journal private-data free.
@@ -307,6 +313,7 @@ def archive(config):
         state = json.loads(status_path.read_text()) if status_path.exists() else {}
         state.update(status='running', started_at=now(), phase='backup')
         write_status(status_path, state)
+        stopped = False
         try:
             if batch_bytes is None:
                 # No signal handling: a containerized backup command can outlive its client
@@ -320,12 +327,8 @@ def archive(config):
             state.update(recovery_point, status='complete', phase='complete', last_success=now())
             state.pop('error', None)
         except Exception as error:
+            stopped = isinstance(error, Stopped)
             state.update(status='failed', error=str(error))
-            if isinstance(error, Stopped):
-                # A restic stopped as it starts can leave its lock, which fails every later
-                # check. unlock removes only locks whose process is gone.
-                with contextlib.suppress(Exception):
-                    run(restic + ['unlock'], 'unlock')
             raise
         finally:
             state['finished_at'] = now()
@@ -334,6 +337,12 @@ def archive(config):
             # the repository, and never remove a leftover directory from another run.
             if snapshot.is_dir() and not snapshot.is_symlink():
                 shutil.rmtree(snapshot)
+            if stopped:
+                # A restic stopped as it starts can leave its lock, which fails every later
+                # check. unlock removes only stale locks. It comes last because the
+                # repository may be unreachable.
+                with contextlib.suppress(Exception):
+                    run(restic + ['unlock'], 'unlock', timeout=UNLOCK_SECONDS)
         print(json.dumps({'status': 'complete', 'snapshot_id': state['snapshot_id']}))
 
 
