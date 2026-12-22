@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/flopwire/flopwire/compare/v0.6.6...v0.7.0) (2026-12-22)
+
+
+### Features
+
+* bound the staging space of off-site backups ([#508](https://github.com/flopwire/flopwire/issues/508)) ([781cf37](https://github.com/flopwire/flopwire/commit/781cf37acedbd8c80a013dff09ded955c2ba807f))
+
 ## [0.6.6](https://github.com/flopwire/flopwire/compare/v0.6.5...v0.6.6) (2026-12-21)
 
 
