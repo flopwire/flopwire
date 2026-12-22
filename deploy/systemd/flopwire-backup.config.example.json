@@ -4,9 +4,10 @@
   "command_staging_dir": "/backup",
   "host": "flopwire-server",
   "object_workers": 4,
+  "object_batch_bytes": 4294967296,
   "flopwire_command": [
     "docker", "compose", "--project-directory", "/opt/flopwire",
-    "run", "--rm", "--no-deps", "--user", "0:0",
+    "run", "--rm", "-T", "--no-deps", "--user", "0:0",
     "--volume", "/mnt/flopwire-backup:/backup", "flopwire"
   ]
 }

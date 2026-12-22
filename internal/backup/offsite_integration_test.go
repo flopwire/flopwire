@@ -5,12 +5,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
 // Exercise the operator script with real pg_dump, object storage and restic.
-// Its downloaded result then goes through the existing application restore test.
-func offsiteRoundTrip(t *testing.T, databaseURL, bucket string) string {
+// It archives twice in each mode and downloads the first run of each. Those
+// results then go through the existing application restore test. changeSource
+// runs between two runs, so a first run is distinct from the second.
+func offsiteRoundTrip(t *testing.T, databaseURL, bucket string, objects int, changeSource func()) (single, batched string) {
 	t.Helper()
 	for _, tool := range []string{"restic", "python3"} {
 		if _, err := exec.LookPath(tool); err != nil {
@@ -51,47 +54,78 @@ func offsiteRoundTrip(t *testing.T, databaseURL, bucket string) string {
 		return output
 	}
 	run("restic", "init")
-	config := map[string]any{"encrypted_staging": true, "staging_dir": stage, "flopwire_command": []string{binary}}
-	raw, _ := json.Marshal(config)
-	configPath := filepath.Join(work, "config.json")
-	if err := os.WriteFile(configPath, raw, 0600); err != nil {
-		t.Fatal(err)
-	}
-	var firstID string
-	for i := 0; i < 2; i++ {
-		run("python3", filepath.Join(root, "scripts/offsite-backup.py"), "--config", configPath)
+	script := filepath.Join(root, "scripts/offsite-backup.py")
+	archive := func(batchBytes int) (id string) {
+		t.Helper()
+		config := map[string]any{"encrypted_staging": true, "staging_dir": stage, "flopwire_command": []string{binary}}
+		wantParts := 0
+		if batchBytes > 0 {
+			config["object_batch_bytes"], wantParts = batchBytes, objects
+		}
+		raw, _ := json.Marshal(config)
+		configPath := filepath.Join(work, "config.json")
+		if err := os.WriteFile(configPath, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		run("python3", script, "--config", configPath)
 		raw, err := os.ReadFile(filepath.Join(stage, "status.json"))
 		if err != nil {
 			t.Fatal(err)
 		}
 		var status struct {
-			Status string `json:"status"`
-			ID     string `json:"snapshot_id"`
+			Status string   `json:"status"`
+			ID     string   `json:"snapshot_id"`
+			Parts  []string `json:"part_snapshot_ids"`
 		}
-		if err := json.Unmarshal(raw, &status); err != nil || status.Status != "complete" {
+		if err := json.Unmarshal(raw, &status); err != nil || status.Status != "complete" || len(status.Parts) != wantParts {
 			t.Fatalf("status %s: %v", raw, err)
-		}
-		if i == 0 {
-			firstID = status.ID
 		}
 		if _, err := os.Stat(filepath.Join(stage, "snapshot")); !os.IsNotExist(err) {
 			t.Fatal("staging backup remains after upload")
 		}
+		return status.ID
 	}
-	var snapshots []map[string]any
-	if err := json.Unmarshal(run("restic", "snapshots", "--json"), &snapshots); err != nil {
-		t.Fatal(err)
+	dataBlobs := func() int { return strings.Count("\n"+string(run("restic", "list", "blobs")), "\ndata ") }
+
+	singleID := archive(0)
+	archive(0)
+	before := dataBlobs()
+	batchedID := archive(1) // one object per part
+	// The dump, manifest, state and run record are new. Objects are not.
+	if added := dataBlobs() - before; added != 4 {
+		t.Fatalf("batched run added %d data blobs, want 4 and no object", added)
 	}
-	if len(snapshots) != 2 {
-		t.Fatalf("snapshots=%d, want both recovery points", len(snapshots))
+	changeSource()
+	archive(1)
+
+	count := func(args ...string) int {
+		t.Helper()
+		var snapshots []map[string]any
+		if err := json.Unmarshal(run("restic", append([]string{"snapshots", "--json"}, args...)...), &snapshots); err != nil {
+			t.Fatal(err)
+		}
+		return len(snapshots)
+	}
+	if got := count("--tag", "flopwire"); got != 4 {
+		t.Fatalf("recovery points=%d, want 4", got)
+	}
+	if got := count(); got != 4+2*objects {
+		t.Fatalf("snapshots=%d, want 4 recovery points and %d parts", got, 2*objects)
 	}
 	run("restic", "check", "--read-data")
-	// Recover the older snapshot after a second run, without the staging files.
-	target := filepath.Join(work, "download")
-	run("restic", "restore", firstID, "--target", target, "--verify")
-	recovered := filepath.Join(target, "snapshot")
-	if _, err := Verify(recovered); err != nil {
-		t.Fatal(err)
+	// Recover the older runs after later ones, without the staging files.
+	fetch := func(name string, download func(target string)) string {
+		t.Helper()
+		target := filepath.Join(work, name)
+		if err := os.Mkdir(target, 0700); err != nil {
+			t.Fatal(err)
+		}
+		download(target)
+		recovered := filepath.Join(target, "snapshot")
+		run(binary, "backup-verify", "--input", recovered)
+		return recovered
 	}
-	return recovered
+	single = fetch("single", func(target string) { run("restic", "restore", singleID, "--target", target, "--verify") })
+	batched = fetch("batched", func(target string) { run("python3", script, "--restore", batchedID, "--target", target) })
+	return single, batched
 }
