@@ -17,7 +17,7 @@ require (
 	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0
 	golang.org/x/term v0.49.0
-	modernc.org/libc v1.83.2
+	modernc.org/libc v1.83.4
 	modernc.org/memory v1.13.2
 	modernc.org/sqlite v1.64.0
 )
