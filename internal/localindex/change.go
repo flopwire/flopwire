@@ -61,6 +61,7 @@ func (w *writeTx) refreshChangeEvents(conv int64) error {
 		return err
 	}
 	if !needed {
+		delete(w.changeCache, conv)
 		return nil
 	}
 	if c := w.changeCache[conv]; c != nil {

@@ -53,7 +53,28 @@ func (w *writeTx) nextChangeUse() uint64 {
 	return w.changeUseSeq
 }
 
+func checkpointCost(c *changeCheckpoint) (int, int64) {
+	size := int64(256)
+	for _, g := range c.groups {
+		size += 256 + g.state.RetainedSize()
+	}
+	return len(c.groups), size
+}
+
 func (w *writeTx) enforceChangeCacheBudget(keepConv int64) bool {
+	// Reject an oversized keepConv before evicting healthy cold conversations.
+	if c := w.changeCache[keepConv]; c != nil {
+		groups, size := checkpointCost(c)
+		if groups > changeCacheGroups || 128+size > changeCacheBudget {
+			if len(w.changeCache) <= 1 {
+				w.changeCache = nil
+				w.changeMapPeak = 0
+			} else {
+				delete(w.changeCache, keepConv)
+			}
+			return false
+		}
+	}
 	for !w.changeCacheWithinBudget() && len(w.changeCache) > 1 {
 		var victim int64
 		var oldest uint64
@@ -70,16 +91,6 @@ func (w *writeTx) enforceChangeCacheBudget(keepConv int64) bool {
 			break
 		}
 		delete(w.changeCache, victim)
-		// Rebuild when Go's non-shrinking map buckets would inflate the budget
-		// estimate over long uptimes with many evicted conversations.
-		if len(w.changeCache) > 0 && w.changeMapPeak > 2*changeCacheGroups {
-			fresh := make(map[int64]*changeCheckpoint, len(w.changeCache))
-			for id, c := range w.changeCache {
-				fresh[id] = c
-			}
-			w.changeCache = fresh
-			w.changeMapPeak = len(fresh)
-		}
 	}
 	if !w.changeCacheWithinBudget() {
 		w.changeCache = nil
@@ -266,11 +277,17 @@ func (w *writeTx) readFreshChangeRows(conv int64, ids []int64) ([]changeNewRow, 
 // mutation, so validating a hit never scans the retained prefix.
 func (w *writeTx) extendChangeEvents(conv int64, c *changeCheckpoint) (bool, error) {
 	// Bound the transient list of fresh tool-row IDs; ordinary transcript rows
-	// never enter this list. Over-budget requests evict cold conversations first;
-	// only if conv itself still exceeds budget do we fall back to full replay.
-	if len(w.changeAdded[conv]) > 4096 || !w.enforceChangeCacheBudget(conv) {
-		w.changeCache = nil
-		w.changeMapPeak = 0
+	// never enter this list. Oversized bursts drop only conv's checkpoint.
+	if len(w.changeAdded[conv]) > 4096 {
+		if len(w.changeCache) <= 1 {
+			w.changeCache = nil
+			w.changeMapPeak = 0
+		} else {
+			delete(w.changeCache, conv)
+		}
+		return false, nil
+	}
+	if !w.enforceChangeCacheBudget(conv) {
 		return false, nil
 	}
 	fresh, err := w.readFreshChangeRows(conv, w.changeAdded[conv])

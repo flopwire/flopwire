@@ -102,6 +102,40 @@ func jsonMayContainKey(s, key string) bool {
 	return strings.Contains(s, key) || strings.Contains(s, `\u`)
 }
 
+// containsFoldASCII reports whether s contains lowerSub using ASCII
+// case-insensitive matching with zero allocations.
+func containsFoldASCII(s, lowerSub string) bool {
+	if len(lowerSub) == 0 {
+		return true
+	}
+	if len(lowerSub) > len(s) {
+		return false
+	}
+	limit := len(s) - len(lowerSub)
+	for i := 0; i <= limit; i++ {
+		j := 0
+		for ; j < len(lowerSub); j++ {
+			c := s[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != lowerSub[j] {
+				break
+			}
+		}
+		if j == len(lowerSub) {
+			return true
+		}
+	}
+	return false
+}
+
+// jsonMayContainKeyFold matches Go's case-insensitive struct field decoding
+// (and \u-escaped keys) without allocating.
+func jsonMayContainKeyFold(s, lowerKey string) bool {
+	return containsFoldASCII(s, lowerKey) || strings.Contains(s, `\u`)
+}
+
 func runningHandle(text string) string {
 	if strings.HasPrefix(text, "Chunk ID: ") {
 		if head, _, ok := strings.Cut(text, "\nOutput:"); ok {
@@ -110,7 +144,7 @@ func runningHandle(text string) string {
 			}
 		}
 	}
-	if !looksLikeJSONObject(text) || !jsonMayContainKey(text, `"session_id"`) || !jsonMayContainKey(text, `"output"`) {
+	if !looksLikeJSONObject(text) || !jsonMayContainKeyFold(text, `"session_id"`) || !jsonMayContainKeyFold(text, `"output"`) {
 		return ""
 	}
 	var v struct {
@@ -127,7 +161,7 @@ func pollHandle(m transcript.Message) string {
 	if m.ToolName != "write_stdin" {
 		return ""
 	}
-	if !looksLikeJSONObject(m.Text) || !jsonMayContainKey(m.Text, `"session_id"`) {
+	if !looksLikeJSONObject(m.Text) || !jsonMayContainKeyFold(m.Text, `"session_id"`) {
 		return ""
 	}
 	var v struct {

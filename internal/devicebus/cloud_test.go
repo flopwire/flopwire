@@ -477,3 +477,48 @@ func TestCloudListBackoffOnRepeatedFailure(t *testing.T) {
 		t.Fatalf("backoff did not reset after recovery: calls=%d", bad.count())
 	}
 }
+
+func TestCloudPushFailureDoesNotInflateListBackoff(t *testing.T) {
+	var mu sync.Mutex
+	now := time.Now()
+	clock := func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	advance := func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
+
+	bad := &failingCloud{agent: "devin", err: errors.New("temporary outage")}
+	cfg := testConfig(nil, nil)
+	cfg.Now = clock
+	cfg.Cloud, cfg.CloudEvery = []vendorcloud.Adapter{bad}, 20*time.Second
+	b := openBus(t, filepath.Join(t.TempDir(), "bus.db"), cfg, &presenceSrc{})
+
+	// One periodic failure sets backoff = 20s.
+	b.listCloud(ctx)
+	if bad.count() != 1 {
+		t.Fatalf("attempt 1: calls=%d, want 1", bad.count())
+	}
+	// Simulate 10 pushSession rechecks failing rapidly; backoff must stay 20s.
+	for range 10 {
+		_ = b.listOne(ctx, bad)
+	}
+	advance(19 * time.Second)
+	b.listCloud(ctx)
+	if bad.count() != 11 {
+		t.Fatalf("listCloud retried before 20s: calls=%d, want 11", bad.count())
+	}
+	advance(1 * time.Second)
+	b.listCloud(ctx)
+	if bad.count() != 12 {
+		t.Fatalf("pushSession failures inflated backoff past 20s: calls=%d, want 12", bad.count())
+	}
+	// A successful listOne resets backoff even though it did not come from listCloud.
+	bad.mu.Lock()
+	bad.err = nil
+	bad.list = []vendorcloud.Session{{Agent: "devin", ID: "devin_01ok"}}
+	bad.mu.Unlock()
+	if err := b.listOne(ctx, bad); err != nil {
+		t.Fatal(err)
+	}
+	b.listCloud(ctx)
+	if bad.count() != 14 {
+		t.Fatalf("successful listOne did not reset backoff: calls=%d, want 14", bad.count())
+	}
+}

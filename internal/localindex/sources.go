@@ -327,7 +327,7 @@ type Companion struct {
 
 // UpsertCompanion records a companion file keyed by path.
 func (s *Store) UpsertCompanion(ctx context.Context, c Companion) error {
-	return s.write(ctx, func(w *writeTx) error {
+	return s.send(ctx, writeReq{ctx: ctx, done: make(chan error, 1), projection: projectionPreserveCompanion, fn: func(w *writeTx) error {
 		var convID, msgID sql.NullInt64
 		if c.SessionID != "" {
 			// A companion can arrive before its transcript worker. Keep its
@@ -355,7 +355,7 @@ func (s *Store) UpsertCompanion(ctx context.Context, c Companion) error {
 			  message_id = coalesce(excluded.message_id, message_id), seen_at = excluded.seen_at`,
 			convID, nullInt(c.SourceID), c.Path, c.Kind, c.Size, c.ContentSHA, boolInt(msgID.Valid), msgID, time.Now().UnixMilli())
 		return err
-	})
+	}})
 }
 
 // PurgeUnlinkedCompanion removes only orphan metadata at an exact path.
@@ -572,15 +572,7 @@ func (s *Store) CapturedClaudeChildrenForParents(ctx context.Context, parents ma
 		if tables != 2 {
 			return fmt.Errorf("localindex: incomplete device sync evidence schema")
 		}
-		return read(`SELECT CASE WHEN json_extract(src.spec,'$.StorageKind')=? THEN coalesce(json_extract(src.spec,'$.Parent'),'') ELSE src.path END,
- coalesce(json_extract(src.spec,'$.SessionKey'),'')
- FROM devsync_sources src
- WHERE (instr(src.path,'subagents')>0 OR instr(src.spec,'subagents')>0 OR instr(src.spec,'\u')>0 OR NOT json_valid(src.spec))
-   AND json_extract(src.spec,'$.Agent')=?
-   AND json_extract(src.spec,'$.StorageKind') IN (?,?)
-   AND substr(json_extract(src.spec,'$.Parser'),1,7)='claude@' AND length(json_extract(src.spec,'$.Parser'))>7
-   AND coalesce(json_extract(src.spec,'$.Export'),0)=0
-   AND EXISTS(SELECT 1 FROM devsync_gens g WHERE g.source_id=src.id AND g.size>0)`, string(transcript.StorageCompanion), string(transcript.AgentClaude), string(transcript.StorageJSONLAppend), string(transcript.StorageCompanion))
+		return read(capturedClaudeChildrenDevsyncSQL, string(transcript.StorageCompanion), string(transcript.AgentClaude), string(transcript.StorageJSONLAppend), string(transcript.StorageCompanion))
 	})
 	out := make(map[string][]string, len(seen))
 	for parent, children := range seen {
@@ -591,6 +583,16 @@ func (s *Store) CapturedClaudeChildrenForParents(ctx context.Context, parents ma
 	}
 	return out, err
 }
+
+const capturedClaudeChildrenDevsyncSQL = `SELECT CASE WHEN json_extract(src.spec,'$.StorageKind')=? THEN coalesce(json_extract(src.spec,'$.Parent'),'') ELSE src.path END,
+ coalesce(json_extract(src.spec,'$.SessionKey'),'')
+ FROM devsync_sources src
+ WHERE (instr(src.path,'subagents')>0 OR instr(src.spec,'subagents')>0 OR instr(src.spec,'\u')>0 OR NOT json_valid(src.spec))
+   AND json_extract(src.spec,'$.Agent')=?
+   AND json_extract(src.spec,'$.StorageKind') IN (?,?)
+   AND substr(json_extract(src.spec,'$.Parser'),1,7)='claude@' AND length(json_extract(src.spec,'$.Parser'))>7
+   AND coalesce(json_extract(src.spec,'$.Export'),0)=0
+   AND EXISTS(SELECT 1 FROM devsync_gens g WHERE g.source_id=src.id AND g.size>0)`
 
 func capturedClaudeChild(roots []string, parent, path, key string) string {
 	for _, root := range roots {

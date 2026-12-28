@@ -387,15 +387,7 @@ func TestCapturedClaudeChildrenSchedulerQueryPlan(t *testing.T) {
 	if err := s.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := s.DB().Query(`EXPLAIN QUERY PLAN SELECT CASE WHEN json_extract(src.spec,'$.StorageKind')=? THEN coalesce(json_extract(src.spec,'$.Parent'),'') ELSE src.path END,
- coalesce(json_extract(src.spec,'$.SessionKey'),'')
- FROM devsync_sources src
- WHERE (instr(src.path,'subagents')>0 OR instr(src.spec,'subagents')>0 OR instr(src.spec,'\u')>0 OR NOT json_valid(src.spec))
-   AND json_extract(src.spec,'$.Agent')=?
-   AND json_extract(src.spec,'$.StorageKind') IN (?,?)
-   AND substr(json_extract(src.spec,'$.Parser'),1,7)='claude@' AND length(json_extract(src.spec,'$.Parser'))>7
-   AND coalesce(json_extract(src.spec,'$.Export'),0)=0
-   AND EXISTS(SELECT 1 FROM devsync_gens g WHERE g.source_id=src.id AND g.size>0)`, string(transcript.StorageCompanion), string(transcript.AgentClaude), string(transcript.StorageJSONLAppend), string(transcript.StorageCompanion))
+	rows, err := s.DB().Query(`EXPLAIN QUERY PLAN `+capturedClaudeChildrenDevsyncSQL, string(transcript.StorageCompanion), string(transcript.AgentClaude), string(transcript.StorageJSONLAppend), string(transcript.StorageCompanion))
 	if err != nil {
 		t.Fatal(err)
 	}

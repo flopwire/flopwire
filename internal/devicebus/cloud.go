@@ -134,7 +134,7 @@ func (b *Bus) listCloud(ctx context.Context) {
 		if wait {
 			continue
 		}
-		if err := b.listOne(ctx, a); err != nil && ctx.Err() != nil {
+		if err := b.listAdapter(ctx, a, true); err != nil && ctx.Err() != nil {
 			return
 		}
 	}
@@ -142,8 +142,13 @@ func (b *Bus) listCloud(ctx context.Context) {
 }
 
 // listOne lists one adapter's sessions and keeps the listing. A failed
-// listing keeps the last one (cloudKeep).
+// listing keeps the last one (cloudKeep) without advancing the periodic
+// listCloud backoff (pushSession rechecks call this directly).
 func (b *Bus) listOne(ctx context.Context, a vendorcloud.Adapter) error {
+	return b.listAdapter(ctx, a, false)
+}
+
+func (b *Bus) listAdapter(ctx context.Context, a vendorcloud.Adapter, recordBackoff bool) error {
 	b.mu.Lock()
 	withheld := b.cfg.RepoWithheld
 	b.mu.Unlock()
@@ -155,17 +160,19 @@ func (b *Bus) listOne(ctx context.Context, a vendorcloud.Adapter) error {
 			return err
 		}
 		// A vendor CLI without a login fails every listing: say so
-		// once and back off exponentially instead of retrying every CloudEvery.
+		// once and back off exponentially on periodic ticks.
 		b.mu.Lock()
 		l := b.cloud[a.Agent()]
 		repeat := l.failure == err.Error()
 		l.failure = err.Error()
-		if l.backoff < b.cfg.CloudEvery {
-			l.backoff = b.cfg.CloudEvery
-		} else {
-			l.backoff = min(l.backoff*2, max(b.cfg.CloudEvery, cloudBackoffMax))
+		if recordBackoff {
+			if l.backoff < b.cfg.CloudEvery {
+				l.backoff = b.cfg.CloudEvery
+			} else {
+				l.backoff = min(l.backoff*2, max(b.cfg.CloudEvery, cloudBackoffMax))
+			}
+			l.nextAt = b.cfg.Now().Add(l.backoff)
 		}
-		l.nextAt = b.cfg.Now().Add(l.backoff)
 		b.cloud[a.Agent()] = l
 		b.mu.Unlock()
 		if !repeat {

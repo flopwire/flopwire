@@ -269,8 +269,14 @@ func TestHandleAndUnknownExecutionPrefilter(t *testing.T) {
 	if got := runningHandle(`{"\u0073ession_id": 9, "output": "ok"}`); got != "session:9" {
 		t.Fatalf("runningHandle escaped key = %q, want session:9", got)
 	}
+	if got := runningHandle(`{"SESSION_ID": 7, "OUTPUT": "hi"}`); got != "session:7" {
+		t.Fatalf("runningHandle uppercase keys = %q, want session:7", got)
+	}
 	if got := pollHandle(transcript.Message{ToolName: "write_stdin", Text: "  {\"\\u0073ession_id\": 12}"}); got != "session:12" {
 		t.Fatalf("pollHandle escaped key = %q, want session:12", got)
+	}
+	if got := pollHandle(transcript.Message{ToolName: "write_stdin", Text: `{"SESSION_ID": 12}`}); got != "session:12" {
+		t.Fatalf("pollHandle uppercase key = %q, want session:12", got)
 	}
 	if !unknownExecution(" \t{\"exit_code\": null}") {
 		t.Fatal("unknownExecution leading ws returned false")

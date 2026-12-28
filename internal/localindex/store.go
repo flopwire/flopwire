@@ -161,6 +161,7 @@ const (
 	projectionPreserveSource          // EnsureSource changes metadata, not retained message inputs
 	projectionPreserveStartGeneration // Public StartGeneration changes catalog metadata only
 	projectionPreserveWatermark       // SaveWatermark updates source watermark/cursor metadata only
+	projectionPreserveCompanion       // UpsertCompanion writes companions/stub conversations only
 )
 
 type writeReq struct {
@@ -570,13 +571,12 @@ func (t *txRun) runOne(r writeReq) {
 		return
 	}
 	if err := r.ctx.Err(); err != nil {
-		t.w.changeCache = nil
 		t.w.changeAdded = nil
 		r.done <- err
 		return
 	}
 	w := t.w
-	if r.projection != projectionRead && r.projection != projectionAppend && r.projection != projectionPreservePlacement && r.projection != projectionPreserveSource && r.projection != projectionPreserveStartGeneration && r.projection != projectionPreserveWatermark {
+	if r.projection != projectionRead && r.projection != projectionAppend && r.projection != projectionPreservePlacement && r.projection != projectionPreserveSource && r.projection != projectionPreserveStartGeneration && r.projection != projectionPreserveWatermark && r.projection != projectionPreserveCompanion {
 		w.changeCache = nil
 		w.changeMapPeak = 0
 	}
