@@ -13,24 +13,28 @@ const (
 	launchdLabel            = "com.flopwire.agent"
 	launchdUnloadTimeout    = 15 * time.Second
 	launchdBootstrapTimeout = 5 * time.Second
+	launchdRunningTimeout   = 3 * time.Second
 	launchdPollInterval     = 100 * time.Millisecond
 )
 
 type launchdService struct {
-	program   string
-	plistPath string
-	runAtLoad bool
+	program        string
+	plistPath      string
+	state          string
+	lastExitReason string
+	lastExitCode   string
+	runAtLoad      bool
 }
 
-// parseLaunchdPrint extracts top-level program, plist path, and RunAtLoad
-// property from `launchctl print` output while ignoring nested blocks such as
-// LWCR or resource coalitions.
+// parseLaunchdPrint extracts top-level program, plist path, state, last exit
+// details, and RunAtLoad property from `launchctl print` output while ignoring
+// nested blocks such as LWCR, arguments, or resource coalitions.
 func parseLaunchdPrint(out string) launchdService {
 	var info launchdService
 	depth := 0
 	for _, line := range strings.Split(out, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "}") && depth > 0 {
+		if trimmed == "}" && depth > 0 {
 			depth--
 		}
 		if depth <= 1 {
@@ -44,6 +48,21 @@ func parseLaunchdPrint(out string) launchdService {
 					info.plistPath = strings.TrimSpace(p)
 				}
 			}
+			if info.state == "" {
+				if s, ok := strings.CutPrefix(trimmed, "state = "); ok {
+					info.state = strings.TrimSpace(s)
+				}
+			}
+			if info.lastExitReason == "" {
+				if r, ok := strings.CutPrefix(trimmed, "last exit reason = "); ok {
+					info.lastExitReason = strings.TrimSpace(r)
+				}
+			}
+			if info.lastExitCode == "" {
+				if c, ok := strings.CutPrefix(trimmed, "last exit code = "); ok {
+					info.lastExitCode = strings.TrimSpace(c)
+				}
+			}
 			if props, ok := strings.CutPrefix(trimmed, "properties = "); ok {
 				for _, tok := range strings.Split(props, "|") {
 					if strings.EqualFold(strings.TrimSpace(tok), "runatload") {
@@ -53,7 +72,7 @@ func parseLaunchdPrint(out string) launchdService {
 				}
 			}
 		}
-		if strings.HasSuffix(trimmed, "{") {
+		if strings.HasSuffix(trimmed, "= {") || strings.HasSuffix(trimmed, "=> {") {
 			depth++
 		}
 	}
@@ -63,11 +82,13 @@ func parseLaunchdPrint(out string) launchdService {
 type launchdEnv struct {
 	uid              int
 	run              func(ctx context.Context, args ...string) ([]byte, error)
+	validatePlist    func(ctx context.Context, path string) ([]byte, error)
 	fileExists       func(path string) bool
 	sleep            func(ctx context.Context, d time.Duration) error
 	now              func() time.Time
 	unloadTimeout    time.Duration
 	bootstrapTimeout time.Duration
+	runningTimeout   time.Duration
 	pollInterval     time.Duration
 }
 
@@ -85,9 +106,9 @@ func restartLaunchd(ctx context.Context, binary string, env launchdEnv) (string,
 
 	info := parseLaunchdPrint(string(out))
 	if info.program != "" && info.program != binary {
-		plist := info.plistPath
-		if plist == "" {
-			plist = "<plist>"
+		plist := "<plist>"
+		if info.plistPath != "" {
+			plist = shellQuote(info.plistPath)
 		}
 		return fmt.Sprintf("the device agent (launchd %s) runs %s, not %s; point its plist at the new binary and run launchctl bootout %s && launchctl bootstrap %s %s", launchdLabel, info.program, binary, svc, domain, plist), nil
 	}
@@ -95,22 +116,38 @@ func restartLaunchd(ctx context.Context, binary string, env launchdEnv) (string,
 	if info.plistPath == "" || !env.fileExists(info.plistPath) {
 		out, err := env.run(ctx, "kickstart", "-k", svc)
 		if err != nil {
-			return "", launchctlErr("launchctl kickstart -k "+svc, out, err)
+			return "", fmt.Errorf("%w (plist path unavailable for full bootout/bootstrap reload)", launchctlErr("launchctl kickstart -k "+svc, out, err))
 		}
-		return fmt.Sprintf("restarted the device agent (launchd %s)", launchdLabel), nil
+		if err := verifyLaunchdRunning(ctx, svc, env); err != nil {
+			return "", fmt.Errorf("%w (plist path unavailable for full bootout/bootstrap reload)", err)
+		}
+		return fmt.Sprintf("restarted the device agent (launchd %s) via kickstart -k (plist path unavailable for full bootout/bootstrap reload)", launchdLabel), nil
 	}
 
+	plistQuoted := shellQuote(info.plistPath)
+	if env.validatePlist != nil {
+		if out, err := env.validatePlist(ctx, info.plistPath); err != nil {
+			return "", fmt.Errorf("invalid launchd plist %s (running agent left untouched): %w", plistQuoted, launchctlErr("plutil -lint "+plistQuoted, out, err))
+		}
+	}
+
+	// Once bootout begins, finish reloading even if the caller's context is
+	// cancelled (e.g. SIGINT/SIGTERM) so the agent is not left unloaded.
+	reloadCtx, cancel := context.WithTimeout(
+		context.WithoutCancel(ctx),
+		env.unloadTimeout+env.bootstrapTimeout+env.runningTimeout+5*time.Second,
+	)
+	defer cancel()
+
 	unloaded := false
-	bootoutOut, bootoutErr := env.run(ctx, "bootout", svc)
+	bootoutOut, bootoutErr := env.run(reloadCtx, "bootout", svc)
 	if bootoutErr != nil {
-		if ctx.Err() != nil {
-			return "", ctx.Err()
+		if reloadCtx.Err() != nil {
+			return "", fmt.Errorf("launchctl bootout %s: %w; wait until `launchctl print %s` reports unloaded, then run: launchctl bootstrap %s %s", svc, reloadCtx.Err(), svc, domain, plistQuoted)
 		}
 		if !isLaunchdInProgress(bootoutOut) {
-			if _, printErr := env.run(ctx, "print", svc); printErr == nil {
+			if _, printErr := env.run(reloadCtx, "print", svc); printErr == nil {
 				return "", launchctlErr("launchctl bootout "+svc, bootoutOut, bootoutErr)
-			} else if ctx.Err() != nil {
-				return "", ctx.Err()
 			}
 			unloaded = true
 		}
@@ -119,46 +156,95 @@ func restartLaunchd(ctx context.Context, binary string, env launchdEnv) (string,
 	if !unloaded {
 		unloadDeadline := env.now().Add(env.unloadTimeout)
 		for {
-			if _, err := env.run(ctx, "print", svc); err != nil {
-				if ctx.Err() != nil {
-					return "", ctx.Err()
-				}
+			if _, err := env.run(reloadCtx, "print", svc); err != nil {
 				break
 			}
 			if !env.now().Before(unloadDeadline) {
-				return "", fmt.Errorf("launchctl bootout %s: service still loaded after %s; recover with: launchctl bootstrap %s %s", svc, env.unloadTimeout, domain, info.plistPath)
+				return "", fmt.Errorf("launchctl bootout %s: service still loaded after %s; wait until `launchctl print %s` reports unloaded, then run: launchctl bootstrap %s %s", svc, env.unloadTimeout, svc, domain, plistQuoted)
 			}
-			if err := env.sleep(ctx, env.pollInterval); err != nil {
-				return "", err
+			if err := env.sleep(reloadCtx, env.pollInterval); err != nil {
+				return "", fmt.Errorf("launchctl bootout %s: %w; wait until `launchctl print %s` reports unloaded, then run: launchctl bootstrap %s %s", svc, err, svc, domain, plistQuoted)
 			}
 		}
 	}
 
 	bootstrapDeadline := env.now().Add(env.bootstrapTimeout)
 	for {
-		out, err := env.run(ctx, "bootstrap", domain, info.plistPath)
+		out, err := env.run(reloadCtx, "bootstrap", domain, info.plistPath)
 		if err == nil {
 			break
 		}
-		if ctx.Err() != nil {
-			return "", ctx.Err()
+		// launchd returns exit 5 (EIO) for already-loaded services (e.g.
+		// concurrent upgrades) as well as missing plists; inspect state first.
+		if _, printErr := env.run(reloadCtx, "print", svc); printErr == nil {
+			break
+		}
+		if !env.fileExists(info.plistPath) {
+			return "", fmt.Errorf("%w; plist disappeared; recover with: launchctl bootstrap %s %s", launchctlErr("launchctl bootstrap "+domain+" "+plistQuoted, out, err), domain, plistQuoted)
 		}
 		if !isTransientBootstrapErr(out, err) || !env.now().Before(bootstrapDeadline) {
-			return "", fmt.Errorf("%w; recover with: launchctl bootstrap %s %s", launchctlErr("launchctl bootstrap "+domain+" "+info.plistPath, out, err), domain, info.plistPath)
+			return "", fmt.Errorf("%w; recover with: launchctl bootstrap %s %s", launchctlErr("launchctl bootstrap "+domain+" "+plistQuoted, out, err), domain, plistQuoted)
 		}
-		if err := env.sleep(ctx, env.pollInterval); err != nil {
-			return "", err
+		if err := env.sleep(reloadCtx, env.pollInterval); err != nil {
+			return "", fmt.Errorf("%w; recover with: launchctl bootstrap %s %s", launchctlErr("launchctl bootstrap "+domain+" "+plistQuoted, out, err), domain, plistQuoted)
 		}
 	}
 
 	if !info.runAtLoad {
-		out, err := env.run(ctx, "kickstart", svc)
+		out, err := env.run(reloadCtx, "kickstart", svc)
 		if err != nil {
 			return "", launchctlErr("launchctl kickstart "+svc, out, err)
 		}
 	}
 
+	if err := verifyLaunchdRunning(reloadCtx, svc, env); err != nil {
+		return "", fmt.Errorf("%w; recover with: launchctl bootstrap %s %s", err, domain, plistQuoted)
+	}
+
 	return fmt.Sprintf("restarted the device agent (launchd %s)", launchdLabel), nil
+}
+
+func verifyLaunchdRunning(ctx context.Context, svc string, env launchdEnv) error {
+	deadline := env.now().Add(env.runningTimeout)
+	var last launchdService
+	var lastErr error
+	for {
+		out, err := env.run(ctx, "print", svc)
+		if err == nil {
+			last = parseLaunchdPrint(string(out))
+			lastErr = nil
+			if strings.EqualFold(last.state, "running") {
+				return nil
+			}
+		} else {
+			lastErr = err
+		}
+		if !env.now().Before(deadline) {
+			break
+		}
+		if err := env.sleep(ctx, env.pollInterval); err != nil {
+			return fmt.Errorf("device agent (%s) did not reach running state: %w", svc, err)
+		}
+	}
+	if lastErr != nil {
+		return fmt.Errorf("device agent (%s) did not reach running state after %s: %w", svc, env.runningTimeout, lastErr)
+	}
+	state := last.state
+	if state == "" {
+		state = "unknown"
+	}
+	details := fmt.Sprintf("state = %s", state)
+	if last.lastExitReason != "" {
+		details += fmt.Sprintf(", last exit reason = %s", last.lastExitReason)
+	}
+	if last.lastExitCode != "" {
+		details += fmt.Sprintf(", last exit code = %s", last.lastExitCode)
+	}
+	return fmt.Errorf("device agent (%s) did not reach running state after %s (%s)", svc, env.runningTimeout, details)
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 }
 
 func sleepContext(ctx context.Context, d time.Duration) error {

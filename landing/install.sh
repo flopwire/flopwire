@@ -19,6 +19,54 @@ fail() {
   exit 1
 }
 
+shell_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+# Extract a top-level field from `launchctl print` output while ignoring
+# nested blocks such as LWCR, arguments, or coalitions.
+launchd_field() {
+  printf '%s\n' "$1" | awk -v key="$2" '
+    { line=$0; sub(/^[[:space:]]+/, "", line) }
+    line == "}" && depth > 0 { depth-- }
+    depth <= 1 && index(line, key " = ") == 1 {
+      sub("^" key " = ", "", line)
+      print line
+      exit
+    }
+    line ~ /(=|=>) \{$/ { depth++ }
+  '
+}
+
+verify_launchd_running() {
+  rd_run_max="${FLOPWIRE_LAUNCHD_RUN_MAX:-15}"
+  rd_poll="${FLOPWIRE_LAUNCHD_POLL_SEC:-0.2}"
+  rd_status_err=""
+  rd_last_state=""
+  rd_last_reason=""
+  rd_last_code=""
+  rd_k=0
+  while :; do
+    if rd_out=$(launchctl print "$rd_target" 2>/dev/null); then
+      rd_last_state=$(launchd_field "$rd_out" "state")
+      rd_last_reason=$(launchd_field "$rd_out" "last exit reason")
+      rd_last_code=$(launchd_field "$rd_out" "last exit code")
+      rd_state_lc=$(printf '%s' "$rd_last_state" | tr '[:upper:]' '[:lower:]')
+      if [ "$rd_state_lc" = "running" ]; then
+        return 0
+      fi
+    fi
+    rd_k=$((rd_k + 1))
+    if [ "$rd_k" -ge "$rd_run_max" ]; then
+      rd_status_err="state = ${rd_last_state:-unknown}"
+      [ -n "$rd_last_reason" ] && rd_status_err="$rd_status_err, last exit reason = $rd_last_reason"
+      [ -n "$rd_last_code" ] && rd_status_err="$rd_status_err, last exit code = $rd_last_code"
+      return 1
+    fi
+    sleep "$rd_poll"
+  done
+}
+
 # Reload a launchd device agent via bootout + bootstrap so launchd refreshes
 # its LWCR cdhash for the replaced ad-hoc-signed binary (kickstart -k alone
 # leaves the agent failing with OS_REASON_CODESIGNING on macOS).
@@ -27,8 +75,23 @@ restart_launchd() {
   rd_target="$rd_domain/com.flopwire.agent"
   rd_plist="$1"
   rd_props="$2"
+  rd_poll="${FLOPWIRE_LAUNCHD_POLL_SEC:-0.2}"
+  rd_unload_max="${FLOPWIRE_LAUNCHD_UNLOAD_MAX:-75}"
+  rd_bootstrap_max="${FLOPWIRE_LAUNCHD_BOOTSTRAP_MAX:-25}"
 
   if [ -n "$rd_plist" ] && [ -f "$rd_plist" ]; then
+    rd_plist_q=$(shell_quote "$rd_plist")
+    if command -v plutil >/dev/null 2>&1; then
+      if ! rd_err=$(plutil -lint "$rd_plist" 2>&1); then
+        fail "invalid launchd plist $rd_plist_q (running agent left untouched): $rd_err"
+      fi
+    fi
+
+    # Defer termination signals between bootout and bootstrap so the agent
+    # is not left unloaded if the caller is interrupted mid-reload.
+    rd_interrupted=0
+    trap 'rd_interrupted=1' HUP INT TERM
+
     rd_unloaded=0
     if rd_err=$(launchctl bootout "$rd_target" 2>&1); then
       :
@@ -38,6 +101,7 @@ restart_launchd() {
         *"in progress"*) ;;
         *)
           if launchctl print "$rd_target" >/dev/null 2>&1; then
+            trap 'exit 130' HUP INT TERM
             fail "launchctl bootout $rd_target failed: $rd_err"
           fi
           rd_unloaded=1
@@ -49,10 +113,11 @@ restart_launchd() {
       rd_i=0
       while launchctl print "$rd_target" >/dev/null 2>&1; do
         rd_i=$((rd_i + 1))
-        if [ "$rd_i" -ge 75 ]; then
-          fail "launchctl bootout $rd_target: service still loaded after 15s; recover with: launchctl bootstrap $rd_domain $rd_plist"
+        if [ "$rd_i" -ge "$rd_unload_max" ]; then
+          trap 'exit 130' HUP INT TERM
+          fail "launchctl bootout $rd_target: service still loaded; wait until 'launchctl print $rd_target' reports unloaded, then run: launchctl bootstrap $rd_domain $rd_plist_q"
         fi
-        sleep 0.2
+        sleep "$rd_poll"
       done
     fi
 
@@ -63,6 +128,15 @@ restart_launchd() {
       if [ "$rd_rc" -eq 0 ]; then
         break
       fi
+      # launchd returns exit 5 (EIO) for already-loaded services as well as
+      # missing plists; check whether it is loaded before retrying.
+      if launchctl print "$rd_target" >/dev/null 2>&1; then
+        break
+      fi
+      if [ ! -f "$rd_plist" ]; then
+        trap 'exit 130' HUP INT TERM
+        fail "launchctl bootstrap $rd_domain $rd_plist_q failed: plist disappeared; recover with: launchctl bootstrap $rd_domain $rd_plist_q"
+      fi
       rd_err_lc=$(printf '%s' "$rd_err" | tr '[:upper:]' '[:lower:]')
       rd_retry=0
       case "$rd_err_lc" in
@@ -72,21 +146,40 @@ restart_launchd() {
         5 | 36 | 37) rd_retry=1 ;;
       esac
       rd_i=$((rd_i + 1))
-      if [ "$rd_retry" -eq 0 ] || [ "$rd_i" -ge 25 ]; then
-        fail "launchctl bootstrap $rd_domain $rd_plist failed: $rd_err; recover with: launchctl bootstrap $rd_domain $rd_plist"
+      if [ "$rd_retry" -eq 0 ] || [ "$rd_i" -ge "$rd_bootstrap_max" ]; then
+        trap 'exit 130' HUP INT TERM
+        fail "launchctl bootstrap $rd_domain $rd_plist_q failed: $rd_err; recover with: launchctl bootstrap $rd_domain $rd_plist_q"
       fi
-      sleep 0.2
+      sleep "$rd_poll"
     done
 
     rd_props_lc=$(printf '%s' "$rd_props" | tr '[:upper:]' '[:lower:]')
     case "|$(printf '%s' "$rd_props_lc" | tr -d '[:space:]')|" in
       *"|runatload|"*) ;;
-      *) launchctl kickstart "$rd_target" ;;
+      *)
+        if ! rd_err=$(launchctl kickstart "$rd_target" 2>&1); then
+          trap 'exit 130' HUP INT TERM
+          fail "launchctl kickstart $rd_target failed: $rd_err"
+        fi
+        ;;
     esac
+
+    trap 'exit 130' HUP INT TERM
+    if ! verify_launchd_running; then
+      fail "device agent ($rd_target) did not reach running state ($rd_status_err); recover with: launchctl bootstrap $rd_domain $rd_plist_q"
+    fi
     printf 'restarted the device agent (launchd com.flopwire.agent)\n'
+    if [ "$rd_interrupted" -ne 0 ]; then
+      exit 130
+    fi
   else
-    launchctl kickstart -k "$rd_target" &&
-      printf 'restarted the device agent (launchd com.flopwire.agent)\n'
+    if ! rd_err=$(launchctl kickstart -k "$rd_target" 2>&1); then
+      fail "launchctl kickstart -k $rd_target failed: $rd_err (plist path unavailable for full bootout/bootstrap reload)"
+    fi
+    if ! verify_launchd_running; then
+      fail "device agent ($rd_target) did not reach running state after kickstart -k ($rd_status_err) (plist path unavailable for full bootout/bootstrap reload)"
+    fi
+    printf 'restarted the device agent (launchd com.flopwire.agent) via kickstart -k (plist path unavailable for full bootout/bootstrap reload)\n'
   fi
 }
 
@@ -157,41 +250,28 @@ main() {
   installed=$("$dir/flopwire" version </dev/null)
   printf 'installed flopwire %s to %s/flopwire\n' "$installed" "$dir"
 
+  # Print PATH advice before reloading so a reload failure never hides it.
+  case ":$PATH:" in
+    *":$dir:"*) ;;
+    *) printf 'add %s to your PATH, then run: flopwire setup\n' "$dir" ;;
+  esac
+
   # Restart a launchd device agent so it runs the new binary, if it runs
   # this one.
   if [ -z "${FLOPWIRE_NO_RESTART:-}" ] && [ "$os" = darwin ] &&
     command -v launchctl >/dev/null 2>&1 &&
     svc=$(launchctl print "gui/$(id -u)/com.flopwire.agent" 2>/dev/null); then
-    program=$(printf '%s\n' "$svc" | awk '
-      { line=$0; sub(/^[[:space:]]+/, "", line) }
-      line ~ /^}/ && depth > 0 { depth-- }
-      depth <= 1 && index(line, "program = ") == 1 && !found { sub(/^program = /, "", line); print line; found=1 }
-      line ~ /\{$/ { depth++ }
-    ')
-    plist=$(printf '%s\n' "$svc" | awk '
-      { line=$0; sub(/^[[:space:]]+/, "", line) }
-      line ~ /^}/ && depth > 0 { depth-- }
-      depth <= 1 && index(line, "path = ") == 1 && !found { sub(/^path = /, "", line); print line; found=1 }
-      line ~ /\{$/ { depth++ }
-    ')
-    props=$(printf '%s\n' "$svc" | awk '
-      { line=$0; sub(/^[[:space:]]+/, "", line) }
-      line ~ /^}/ && depth > 0 { depth-- }
-      depth <= 1 && index(line, "properties = ") == 1 { sub(/^properties = /, "", line); print line; exit }
-      line ~ /\{$/ { depth++ }
-    ')
+    program=$(launchd_field "$svc" "program")
+    plist=$(launchd_field "$svc" "path")
+    props=$(launchd_field "$svc" "properties")
     if [ -z "$program" ] || [ "$program" = "$dir/flopwire" ]; then
       restart_launchd "$plist" "$props"
     else
-      plist_hint="${plist:-<plist>}"
+      plist_hint="<plist>"
+      [ -n "$plist" ] && plist_hint=$(shell_quote "$plist")
       printf 'the device agent (launchd com.flopwire.agent) runs %s, not the binary just installed; point its plist at %s/flopwire and run launchctl bootout gui/%s/com.flopwire.agent && launchctl bootstrap gui/%s %s\n' "$program" "$dir" "$(id -u)" "$(id -u)" "$plist_hint"
     fi
   fi
-
-  case ":$PATH:" in
-    *":$dir:"*) ;;
-    *) printf 'add %s to your PATH, then run: flopwire setup\n' "$dir" ;;
-  esac
 }
 
 # Everything above is a definition, so a truncated download runs nothing.
