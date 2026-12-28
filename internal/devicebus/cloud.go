@@ -38,9 +38,14 @@ import (
 // cloudList is one adapter's last listing.
 type cloudList struct {
 	sessions []Session
-	at       time.Time // when it was listed
-	failure  string    // the last listing's error, logged once until it changes
+	at       time.Time     // when it was listed
+	failure  string        // the last listing's error, logged once until it changes
+	backoff  time.Duration // exponential backoff after repeated listing failures
+	nextAt   time.Time     // earliest next periodic listing attempt after a failure
 }
+
+// cloudBackoffMax bounds the periodic retry delay for a repeatedly failing adapter.
+const cloudBackoffMax = 10 * time.Minute
 
 // cloudKeep is how long a listing stays in use after its adapter last
 // listed successfully: a vendor that fails once does not end its sessions
@@ -120,8 +125,16 @@ func (b *Bus) kickPush() {
 // path rules withhold (by name) is left out: nothing about it may reach
 // the server.
 func (b *Bus) listCloud(ctx context.Context) {
+	now := b.cfg.Now()
 	for _, a := range b.cfg.Cloud {
-		if err := b.listOne(ctx, a); err != nil && ctx.Err() != nil {
+		b.mu.Lock()
+		l, ok := b.cloud[a.Agent()]
+		wait := ok && !l.nextAt.IsZero() && now.Before(l.nextAt)
+		b.mu.Unlock()
+		if wait {
+			continue
+		}
+		if err := b.listAdapter(ctx, a, true); err != nil && ctx.Err() != nil {
 			return
 		}
 	}
@@ -129,8 +142,13 @@ func (b *Bus) listCloud(ctx context.Context) {
 }
 
 // listOne lists one adapter's sessions and keeps the listing. A failed
-// listing keeps the last one (cloudKeep).
+// listing keeps the last one (cloudKeep) without advancing the periodic
+// listCloud backoff (pushSession rechecks call this directly).
 func (b *Bus) listOne(ctx context.Context, a vendorcloud.Adapter) error {
+	return b.listAdapter(ctx, a, false)
+}
+
+func (b *Bus) listAdapter(ctx context.Context, a vendorcloud.Adapter, recordBackoff bool) error {
 	b.mu.Lock()
 	withheld := b.cfg.RepoWithheld
 	b.mu.Unlock()
@@ -142,11 +160,19 @@ func (b *Bus) listOne(ctx context.Context, a vendorcloud.Adapter) error {
 			return err
 		}
 		// A vendor CLI without a login fails every listing: say so
-		// once, not every CloudEvery.
+		// once and back off exponentially on periodic ticks.
 		b.mu.Lock()
 		l := b.cloud[a.Agent()]
 		repeat := l.failure == err.Error()
 		l.failure = err.Error()
+		if recordBackoff {
+			if l.backoff < b.cfg.CloudEvery {
+				l.backoff = b.cfg.CloudEvery
+			} else {
+				l.backoff = min(l.backoff*2, max(b.cfg.CloudEvery, cloudBackoffMax))
+			}
+			l.nextAt = b.cfg.Now().Add(l.backoff)
+		}
 		b.cloud[a.Agent()] = l
 		b.mu.Unlock()
 		if !repeat {

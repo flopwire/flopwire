@@ -242,3 +242,72 @@ func BenchmarkCommitEvidenceReplay(b *testing.B) {
 		}
 	}
 }
+
+func TestHandleAndUnknownExecutionPrefilter(t *testing.T) {
+	plain := strings.Repeat("plain shell output line without json\n", 128)
+	if got := runningHandle(plain); got != "" {
+		t.Fatalf("runningHandle(plain) = %q", got)
+	}
+	if got := pollHandle(transcript.Message{ToolName: "write_stdin", Text: plain}); got != "" {
+		t.Fatalf("pollHandle(plain) = %q", got)
+	}
+	if unknownExecution(plain) {
+		t.Fatal("unknownExecution(plain) = true")
+	}
+	allocs := testing.AllocsPerRun(20, func() {
+		_ = runningHandle(plain)
+		_ = pollHandle(transcript.Message{ToolName: "write_stdin", Text: plain})
+		_ = unknownExecution(plain)
+	})
+	if allocs != 0 {
+		t.Fatalf("plain prefilter allocated %.0f times, want 0", allocs)
+	}
+
+	if got := runningHandle(" \n\t{\"session_id\": 7, \"output\": \"hi\"}"); got != "session:7" {
+		t.Fatalf("runningHandle leading ws = %q, want session:7", got)
+	}
+	if got := runningHandle(`{"\u0073ession_id": 9, "output": "ok"}`); got != "session:9" {
+		t.Fatalf("runningHandle escaped key = %q, want session:9", got)
+	}
+	if got := runningHandle(`{"SESSION_ID": 7, "OUTPUT": "hi"}`); got != "session:7" {
+		t.Fatalf("runningHandle uppercase keys = %q, want session:7", got)
+	}
+	if got := pollHandle(transcript.Message{ToolName: "write_stdin", Text: "  {\"\\u0073ession_id\": 12}"}); got != "session:12" {
+		t.Fatalf("pollHandle escaped key = %q, want session:12", got)
+	}
+	if got := pollHandle(transcript.Message{ToolName: "write_stdin", Text: `{"SESSION_ID": 12}`}); got != "session:12" {
+		t.Fatalf("pollHandle uppercase key = %q, want session:12", got)
+	}
+	if !unknownExecution(" \t{\"exit_code\": null}") {
+		t.Fatal("unknownExecution leading ws returned false")
+	}
+	if !unknownExecution(`{"\u0065xit_code": null}`) {
+		t.Fatal("unknownExecution escaped key returned false")
+	}
+	if unknownExecution(`{"EXIT_CODE": null}`) {
+		t.Fatal("unknownExecution must stay case-sensitive for EXIT_CODE")
+	}
+	if !isShellAssignment("FOO=bar") || !isShellAssignment("_a1=") {
+		t.Fatal("expected valid shell assignments")
+	}
+	if isShellAssignment("1FOO=bar") || isShellAssignment("=bar") || isShellAssignment("FOO") || isShellAssignment("FOO-BAR=1") {
+		t.Fatal("unexpected shell assignment match")
+	}
+}
+
+func BenchmarkCommitEvidenceStepPlainResults(b *testing.B) {
+	largeOut := strings.Repeat("ok line of test output with 1234567890abcdef\n", 1024)
+	cmd := `FOO=1 BAR=2 git -C /repo add -A && git -C /repo commit -m "msg" && git status --short`
+	rows := make([]transcript.Message, 0, 200)
+	for i := range 100 {
+		id := fmt.Sprint(i)
+		rows = append(rows, evidenceCall(id, cmd, int64(i*2)), evidenceResult(id, largeOut, int64(i*2+1)))
+	}
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		var st CommitEvidenceState
+		for _, m := range rows {
+			st.Step(m)
+		}
+	}
+}

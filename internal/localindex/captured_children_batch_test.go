@@ -137,7 +137,7 @@ func TestCapturedClaudeChildrenBatchScansOnce(t *testing.T) {
 		if strings.Contains(sql, "FROM sources src") {
 			legacyScans += n
 		}
-		if strings.Contains(sql, "FROM devsync_sources src JOIN devsync_gens") {
+		if strings.Contains(sql, "FROM devsync_sources src") {
 			legacySyncScans += n
 		}
 	}
@@ -156,7 +156,7 @@ func TestCapturedClaudeChildrenBatchScansOnce(t *testing.T) {
 		if strings.Contains(sql, "FROM sources src") {
 			batchScans += n
 		}
-		if strings.Contains(sql, "FROM devsync_sources src JOIN devsync_gens") {
+		if strings.Contains(sql, "FROM devsync_sources src") {
 			batchSyncScans += n
 		}
 	}
@@ -367,4 +367,46 @@ func TestCapturedClaudeChildrenSchedulerEscapedParentAndMalformedSpec(t *testing
 			t.Fatal("malformed retained spec must fail closed")
 		}
 	}
+}
+
+func TestCapturedClaudeChildrenSchedulerQueryPlan(t *testing.T) {
+	s := openEvidenceTest(t)
+	if err := s.write(ctx, func(w *writeTx) error {
+		for _, stmt := range []string{
+			`CREATE TABLE devsync_sources(id INTEGER PRIMARY KEY,path TEXT,spec TEXT,generation INTEGER)`,
+			`CREATE TABLE devsync_gens(source_id INTEGER,generation INTEGER,size INTEGER,PRIMARY KEY(source_id,generation))`,
+		} {
+			if _, err := w.exec(stmt); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.DB().Query(`EXPLAIN QUERY PLAN `+capturedClaudeChildrenDevsyncSQL, string(transcript.StorageCompanion), string(transcript.AgentClaude), string(transcript.StorageJSONLAppend), string(transcript.StorageCompanion))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan []string
+	for rows.Next() {
+		var a, b, c int
+		var detail string
+		if err := rows.Scan(&a, &b, &c, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan = append(plan, detail)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(plan, "\n")
+	if !strings.Contains(joined, "SEARCH g EXISTS USING INDEX") || !strings.Contains(joined, "(source_id=?)") || strings.Contains(joined, "SCAN g") || strings.Contains(joined, "TEMP B-TREE") {
+		t.Fatalf("unexpected devsync children query plan:\n%s", joined)
+	}
+	t.Log(joined)
 }

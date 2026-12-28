@@ -58,8 +58,9 @@ func (s *CommitEvidenceState) Step(message transcript.Message) []CommitEvidence 
 		}
 		if m.Kind == transcript.KindToolResult && m.Enrichment["command_completion"] == true {
 			cmds := shellCmds(&m)
-			g, ok := readCall(cmds)
-			uncertainPlacement := placementUnsupported(cmds)
+			parsed := parseShellCmds(cmds)
+			g, ok := readCallParsed(parsed)
+			uncertainPlacement := placementUnsupportedParsed(parsed)
 			if uncertainPlacement {
 				g.commit = okNone
 				g.reveal = ""
@@ -69,7 +70,7 @@ func (s *CommitEvidenceState) Step(message transcript.Message) []CommitEvidence 
 				lastMover = m.Ordinal
 			}
 			if ok {
-				op, cwd, known := evidenceOperation(cmds)
+				op, cwd, known := evidenceOperationParsed(parsed)
 				if uncertainPlacement {
 					cwd = ""
 					known = false
@@ -85,7 +86,7 @@ func (s *CommitEvidenceState) Step(message transcript.Message) []CommitEvidence 
 				}
 				base := CommitEvidence{Operation: strings.Clone(op), Command: compactEvidenceRef(m), Result: compactEvidenceRef(m), CommandDirectory: strings.Clone(cwd), DirectoryKnown: known, Outcome: outcome}
 				printed := false
-				if g.printed && printedCommandsSafe(cmds) {
+				if g.printed && printedCommandsSafeParsed(parsed) {
 					for _, hash := range printedEvidenceHashes(out) {
 						e := base
 						e.Hash = hash
@@ -142,8 +143,9 @@ func (s *CommitEvidenceState) Step(message transcript.Message) []CommitEvidence 
 				// A fully literal wrapper can establish a HEAD-move barrier without
 				// supplying output evidence. Never trust heuristic event enrichment.
 				cmds, literal := literalExecCommands(m.Text)
-				g, parsed := readCall(cmds)
-				if !literal || !parsed || !revealCommandsOnly(cmds) || placementUnsupported(cmds) || g.mover || slices.ContainsFunc(g.ends, func(e [2]string) bool { return e[0] != e[1] }) {
+				parsed := parseShellCmds(cmds)
+				g, parsedOK := readCallParsed(parsed)
+				if !literal || !parsedOK || !revealCommandsOnly(cmds) || placementUnsupportedParsed(parsed) || g.mover || slices.ContainsFunc(g.ends, func(e [2]string) bool { return e[0] != e[1] }) {
 					open = nil
 					lastMover = m.Ordinal
 				}
@@ -154,14 +156,15 @@ func (s *CommitEvidenceState) Step(message transcript.Message) []CommitEvidence 
 			bare := m
 			bare.Enrichment = nil
 			cmds := shellCmds(&bare)
-			g, ok := readCall(cmds)
+			parsed := parseShellCmds(cmds)
+			g, ok := readCallParsed(parsed)
 			if !ok || len(cmds) == 0 {
 				lastMover = m.Ordinal
 				open = nil
 				continue
 			}
-			op, cwd, known := evidenceOperation(cmds)
-			if placementUnsupported(cmds) {
+			op, cwd, known := evidenceOperationParsed(parsed)
+			if placementUnsupportedParsed(parsed) {
 				cwd = ""
 				known = false
 				g.commit = okNone
@@ -172,7 +175,7 @@ func (s *CommitEvidenceState) Step(message transcript.Message) []CommitEvidence 
 				open = nil
 				lastMover = m.Ordinal
 			}
-			p := pendingCommitEvidence{ref: compactEvidenceRef(m), printedSafe: g.printed && printedCommandsSafe(cmds), g: compactEvidenceGit(g), operation: strings.Clone(op), cwd: strings.Clone(cwd), known: known}
+			p := pendingCommitEvidence{ref: compactEvidenceRef(m), printedSafe: g.printed && printedCommandsSafeParsed(parsed), g: compactEvidenceGit(g), operation: strings.Clone(op), cwd: strings.Clone(cwd), known: known}
 			if !g.self && g.reveal != "" && open != nil && g.revWhere == openWhere {
 				copy := *open
 				p.reveal = &copy
@@ -201,9 +204,10 @@ func (s *CommitEvidenceState) Step(message transcript.Message) []CommitEvidence 
 			delete(handles, p.handle)
 		}
 		out, failed := shellOut(m.Text)
-		success := !failed && !m.IsError && !unknownExecution(m.Text)
+		unknown := unknownExecution(m.Text)
+		success := !failed && !m.IsError && !unknown
 		outcome := "succeeded"
-		if unknownExecution(m.Text) {
+		if unknown {
 			outcome = "unknown"
 		}
 		if failed || m.IsError {

@@ -336,9 +336,9 @@ const (
 // head is the current version of a message key, with the attributes the
 // digest counts.
 type head struct {
-	id, version int64
-	text        []byte
-	sha         []byte
+	id, convID, version int64
+	text                []byte
+	sha                 []byte
 
 	kind                 string
 	tool, callID, enrich sql.NullString
@@ -387,7 +387,7 @@ func (w *writeTx) findHead(b *Batch, convID int64, m *transcript.Message) (*head
 		return nil, err
 	}
 	h := &head{}
-	if err := row.Scan(&h.id, &h.version, &h.text, &h.sha, &h.kind, &h.tool, &h.callID, &h.enrich, &h.isError, &h.superseded, &h.onPath); err != nil {
+	if err := row.Scan(&h.id, &h.convID, &h.version, &h.text, &h.sha, &h.kind, &h.tool, &h.callID, &h.enrich, &h.isError, &h.superseded, &h.onPath); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
@@ -396,7 +396,7 @@ func (w *writeTx) findHead(b *Batch, convID int64, m *transcript.Message) (*head
 	return h, nil
 }
 
-const headCols = `id, version, text, content_sha, kind, tool_name, tool_call_id, enrichment, is_error, superseded, on_active_path`
+const headCols = `id, conversation_id, version, text, content_sha, kind, tool_name, tool_call_id, enrichment, is_error, superseded, on_active_path`
 
 // locatorKey matches the messages_locator_head index expression.
 func locatorKey(m *transcript.Message) any {
@@ -415,6 +415,9 @@ func (w *writeTx) upsertMessage(b *Batch, convID int64, m *transcript.Message, p
 		_, err := w.insertMessage(b, convID, m, p, 1)
 		res.Inserted++
 		return rowAdded, err
+	}
+	if h.convID != convID {
+		delete(w.changeCache, h.convID)
 	}
 	if w.changeCache[convID] != nil {
 		before, err := w.changeInput(h.id)

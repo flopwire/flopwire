@@ -66,3 +66,41 @@ func BenchmarkChangeProjectionReplay(b *testing.B) {
 		b.Fatal("projection changed stored evidence or identities")
 	}
 }
+
+func BenchmarkChangeProjectionIncrementalAcrossCommits(b *testing.B) {
+	p := newPerfIndex(b)
+	var msgs []*transcript.Message
+	for i := 0; i < 128; i++ {
+		pair := changePair("projection-inc", i, "abcdef0")
+		pair[1].Text += strings.Repeat(" safe output", 512)
+		pair[1].ContentSHA = sha256.Sum256([]byte(pair[1].Text))
+		pair[1].FullLen = len(pair[1].Text)
+		msgs = append(msgs, pair...)
+	}
+	if _, err := p.s.ApplyBatch(ctx, Batch{
+		SourceID:      p.id,
+		Generation:    1,
+		Conversations: []*transcript.Conversation{{Agent: transcript.AgentClaude, SessionID: "projection-inc", Cwd: "/repo"}},
+		Messages:      msgs,
+	}); err != nil {
+		b.Fatal(err)
+	}
+	if err := p.s.Sync(ctx); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		pair := changePair("projection-inc", 128+i, "1234567")
+		if _, err := p.s.ApplyBatch(ctx, Batch{
+			SourceID:   p.id,
+			Generation: 1,
+			Messages:   pair,
+		}); err != nil {
+			b.Fatal(err)
+		}
+		if err := p.s.Sync(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

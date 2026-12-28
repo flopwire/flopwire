@@ -84,6 +84,58 @@ func ExtractCommitEvidence(messages []transcript.Message) []CommitEvidence {
 // poll arguments. An occurrence in arbitrary output cannot establish ownership.
 var runningSession = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`(?m)^Process running with session ID ([0-9]+)$`) })
 
+func looksLikeJSONObject(s string) bool {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ' ', '\t', '\r', '\n':
+			continue
+		case '{':
+			return true
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+func jsonMayContainKey(s, key string) bool {
+	return strings.Contains(s, key) || strings.Contains(s, `\u`)
+}
+
+// containsFoldASCII reports whether s contains lowerSub using ASCII
+// case-insensitive matching with zero allocations.
+func containsFoldASCII(s, lowerSub string) bool {
+	if len(lowerSub) == 0 {
+		return true
+	}
+	if len(lowerSub) > len(s) {
+		return false
+	}
+	limit := len(s) - len(lowerSub)
+	for i := 0; i <= limit; i++ {
+		j := 0
+		for ; j < len(lowerSub); j++ {
+			c := s[i+j]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != lowerSub[j] {
+				break
+			}
+		}
+		if j == len(lowerSub) {
+			return true
+		}
+	}
+	return false
+}
+
+// jsonMayContainKeyFold matches Go's case-insensitive struct field decoding
+// (and \u-escaped keys) without allocating.
+func jsonMayContainKeyFold(s, lowerKey string) bool {
+	return containsFoldASCII(s, lowerKey) || strings.Contains(s, `\u`)
+}
+
 func runningHandle(text string) string {
 	if strings.HasPrefix(text, "Chunk ID: ") {
 		if head, _, ok := strings.Cut(text, "\nOutput:"); ok {
@@ -91,6 +143,9 @@ func runningHandle(text string) string {
 				return "session:" + m[1]
 			}
 		}
+	}
+	if !looksLikeJSONObject(text) || !jsonMayContainKeyFold(text, `"session_id"`) || !jsonMayContainKeyFold(text, `"output"`) {
+		return ""
 	}
 	var v struct {
 		SessionID *int64  `json:"session_id"`
@@ -104,6 +159,9 @@ func runningHandle(text string) string {
 }
 func pollHandle(m transcript.Message) string {
 	if m.ToolName != "write_stdin" {
+		return ""
+	}
+	if !looksLikeJSONObject(m.Text) || !jsonMayContainKeyFold(m.Text, `"session_id"`) {
 		return ""
 	}
 	var v struct {
@@ -134,15 +192,18 @@ func printedEvidenceHashes(out string) []string {
 }
 
 func evidenceOperation(cmds []shellCmd) (string, string, bool) {
+	return evidenceOperationParsed(parseShellCmds(cmds))
+}
+
+func evidenceOperationParsed(parsed []parsedShellCmd) (string, string, bool) {
 	op, cwd := "", ""
 	known := false
-	for _, c := range cmds {
-		segs, ok := splitShell(c.line)
-		if !ok {
+	for _, p := range parsed {
+		if !p.ok {
 			return "unknown", "", false
 		}
-		where := c.cwd
-		for _, s := range segs {
+		where := p.cmd.cwd
+		for _, s := range p.segs {
 			w := stripPrefix(s.words)
 			if len(w) == 0 {
 				continue
@@ -180,12 +241,14 @@ func printedOutputSafe(m transcript.Message) bool {
 	return printedCommandsSafe(shellCmds(&m))
 }
 func printedCommandsSafe(cmds []shellCmd) bool {
-	for _, c := range cmds {
-		segs, ok := splitShell(c.line)
-		if !ok {
+	return printedCommandsSafeParsed(parseShellCmds(cmds))
+}
+func printedCommandsSafeParsed(parsed []parsedShellCmd) bool {
+	for _, p := range parsed {
+		if !p.ok {
 			return false
 		}
-		for _, s := range segs {
+		for _, s := range p.segs {
 			w := stripPrefix(s.words)
 			if len(w) == 0 {
 				continue
@@ -207,13 +270,16 @@ func printedCommandsSafe(cmds []shellCmd) bool {
 			}
 		}
 	}
-	return len(cmds) > 0
+	return len(parsed) > 0
 }
 
 func unknownExecution(text string) bool {
 	if strings.HasPrefix(text, "Chunk ID: ") {
 		head, _, ok := strings.Cut(text, "\nOutput:")
 		return ok && !strings.Contains(head, "\nProcess exited with code ")
+	}
+	if !looksLikeJSONObject(text) || !jsonMayContainKey(text, `"exit_code"`) {
+		return false
 	}
 	var v map[string]json.RawMessage
 	if json.Unmarshal([]byte(text), &v) == nil {
@@ -227,12 +293,14 @@ func unknownExecution(text string) bool {
 // Placement-changing wrappers and repository overrides need their own context
 // model. Keep printed observations, but never infer HEAD continuity through them.
 func placementUnsupported(cmds []shellCmd) bool {
-	for _, c := range cmds {
-		segs, ok := splitShell(c.line)
-		if !ok {
+	return placementUnsupportedParsed(parseShellCmds(cmds))
+}
+func placementUnsupportedParsed(parsed []parsedShellCmd) bool {
+	for _, p := range parsed {
+		if !p.ok {
 			return true
 		}
-		for _, s := range segs {
+		for _, s := range p.segs {
 			for i, w := range s.words {
 				if strings.HasPrefix(w, "GIT_DIR=") || strings.HasPrefix(w, "GIT_WORK_TREE=") || strings.HasPrefix(w, "GIT_COMMON_DIR=") || w == "--git-dir" || strings.HasPrefix(w, "--git-dir=") || w == "--work-tree" || strings.HasPrefix(w, "--work-tree=") {
 					return true
