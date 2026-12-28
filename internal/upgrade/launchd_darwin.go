@@ -2,34 +2,46 @@ package upgrade
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"os/exec"
-	"strings"
+	"os/signal"
+	"syscall"
+	"time"
 )
 
-// RestartLaunchd restarts the launchd device agent (com.flopwire.agent)
+// RestartLaunchd reloads the launchd device agent (com.flopwire.agent)
 // when it is loaded and runs binary; it reports what it did, or what to
 // fix when the agent runs another binary. No loaded agent is not an
 // error.
+//
+// Reloading via bootout + bootstrap clears launchd's managed LWCR
+// (which pins the old ad-hoc-signed binary's cdhash); `launchctl
+// kickstart -k` alone leaves the job failing with OS_REASON_CODESIGNING.
 func RestartLaunchd(ctx context.Context, binary string) (string, error) {
-	svc := fmt.Sprintf("gui/%d/com.flopwire.agent", os.Getuid())
-	out, err := exec.CommandContext(ctx, "launchctl", "print", svc).Output()
-	if err != nil {
-		return "", nil // not loaded
-	}
-	program := ""
-	for _, line := range strings.Split(string(out), "\n") {
-		if p, ok := strings.CutPrefix(strings.TrimSpace(line), "program = "); ok {
-			program = strings.TrimSpace(p)
-			break
-		}
-	}
-	if program != "" && program != binary {
-		return fmt.Sprintf("the device agent (launchd com.flopwire.agent) runs %s, not %s; point its plist at the new binary and run launchctl kickstart -k %s", program, binary, svc), nil
-	}
-	if err := exec.CommandContext(ctx, "launchctl", "kickstart", "-k", svc).Run(); err != nil {
-		return "", fmt.Errorf("launchctl kickstart -k %s: %w", svc, err)
-	}
-	return "restarted the device agent (launchd com.flopwire.agent)", nil
+	// Guard against SIGHUP (e.g. dropped SSH session) and repeated
+	// SIGINT/SIGTERM killing the process in the gap between launchctl
+	// bootout and launchctl bootstrap.
+	sig := make(chan os.Signal, 2)
+	signal.Notify(sig, syscall.SIGHUP, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sig)
+
+	return restartLaunchd(ctx, binary, launchdEnv{
+		uid: os.Getuid(),
+		run: func(ctx context.Context, args ...string) ([]byte, error) {
+			return newIsolatedCmd(ctx, "launchctl", args...).CombinedOutput()
+		},
+		validatePlist: func(ctx context.Context, path string) ([]byte, error) {
+			return exec.CommandContext(ctx, "plutil", "-lint", path).CombinedOutput()
+		},
+		fileExists: func(path string) bool {
+			info, err := os.Stat(path)
+			return err == nil && !info.IsDir()
+		},
+		sleep:            sleepContext,
+		now:              time.Now,
+		unloadTimeout:    launchdUnloadTimeout,
+		bootstrapTimeout: launchdBootstrapTimeout,
+		runningTimeout:   launchdRunningTimeout,
+		pollInterval:     launchdPollInterval,
+	})
 }
