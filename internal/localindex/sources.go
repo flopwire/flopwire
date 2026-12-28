@@ -248,7 +248,13 @@ func parseFileID(s string) transcript.FileID {
 // SaveWatermark records the source's watermark and parser cursor state.
 // ApplyBatch can do the same atomically with the rows it writes.
 func (s *Store) SaveWatermark(ctx context.Context, sourceID int64, wm transcript.Watermark, cursorState []byte) error {
-	return s.write(ctx, func(w *writeTx) error { return w.saveWatermark(sourceID, &wm, cursorState) })
+	return s.send(ctx, saveWatermarkRequest(ctx, sourceID, wm, cursorState))
+}
+
+func saveWatermarkRequest(ctx context.Context, sourceID int64, wm transcript.Watermark, cursorState []byte) writeReq {
+	return writeReq{ctx: ctx, done: make(chan error, 1), projection: projectionPreserveWatermark, fn: func(w *writeTx) error {
+		return w.saveWatermark(sourceID, &wm, cursorState)
+	}}
 }
 
 func (w *writeTx) saveWatermark(sourceID int64, wm *transcript.Watermark, state []byte) error {
@@ -566,13 +572,15 @@ func (s *Store) CapturedClaudeChildrenForParents(ctx context.Context, parents ma
 		if tables != 2 {
 			return fmt.Errorf("localindex: incomplete device sync evidence schema")
 		}
-		return read(`SELECT DISTINCT CASE WHEN json_extract(src.spec,'$.StorageKind')=? THEN coalesce(json_extract(src.spec,'$.Parent'),'') ELSE src.path END,
+		return read(`SELECT CASE WHEN json_extract(src.spec,'$.StorageKind')=? THEN coalesce(json_extract(src.spec,'$.Parent'),'') ELSE src.path END,
  coalesce(json_extract(src.spec,'$.SessionKey'),'')
- FROM devsync_sources src JOIN devsync_gens g ON g.source_id=src.id
- WHERE g.size>0 AND json_extract(src.spec,'$.Agent')=?
+ FROM devsync_sources src
+ WHERE (instr(src.path,'subagents')>0 OR instr(src.spec,'subagents')>0 OR instr(src.spec,'\u')>0 OR NOT json_valid(src.spec))
+   AND json_extract(src.spec,'$.Agent')=?
    AND json_extract(src.spec,'$.StorageKind') IN (?,?)
    AND substr(json_extract(src.spec,'$.Parser'),1,7)='claude@' AND length(json_extract(src.spec,'$.Parser'))>7
-   AND coalesce(json_extract(src.spec,'$.Export'),0)=0`, string(transcript.StorageCompanion), string(transcript.AgentClaude), string(transcript.StorageJSONLAppend), string(transcript.StorageCompanion))
+   AND coalesce(json_extract(src.spec,'$.Export'),0)=0
+   AND EXISTS(SELECT 1 FROM devsync_gens g WHERE g.source_id=src.id AND g.size>0)`, string(transcript.StorageCompanion), string(transcript.AgentClaude), string(transcript.StorageJSONLAppend), string(transcript.StorageCompanion))
 	})
 	out := make(map[string][]string, len(seen))
 	for parent, children := range seen {

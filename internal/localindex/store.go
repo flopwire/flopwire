@@ -131,6 +131,13 @@ type Store struct {
 	// redaction (writer only).
 	mainScrubTries int
 
+	// Cross-commit incremental change-projection checkpoints (writer only).
+	// Transferred into writeTx at BeginTx and restored only after Commit succeeds.
+	// Single-writer ownership of localindex tables is enforced by index.db.lock.
+	changeCache   map[int64]*changeCheckpoint
+	changeMapPeak int
+	changeUseSeq  uint64
+
 	readOnly bool
 	tombs    *tombstones // local message redactions (writing stores)
 	// reconcileDue: a transaction that may have held redaction masks was
@@ -153,6 +160,7 @@ const (
 	projectionPreservePlacement       // SavePlacement changes visibility metadata, not extractor inputs
 	projectionPreserveSource          // EnsureSource changes metadata, not retained message inputs
 	projectionPreserveStartGeneration // Public StartGeneration changes catalog metadata only
+	projectionPreserveWatermark       // SaveWatermark updates source watermark/cursor metadata only
 )
 
 type writeReq struct {
@@ -504,7 +512,10 @@ func (s *Store) writer() {
 			r.done <- err
 			continue
 		}
-		w := &writeTx{s: s, tx: tx, ctx: context.Background()}
+		// Clear s.changeCache while the transaction runs so any rollback,
+		// error, or panic never leaves stale checkpoints on Store.
+		w := &writeTx{s: s, tx: tx, ctx: context.Background(), changeCache: s.changeCache, changeMapPeak: s.changeMapPeak}
+		s.changeCache, s.changeMapPeak = nil, 0
 		t := &txRun{w: w, started: time.Now()}
 		t.run(r)
 		for !t.full() {
@@ -565,8 +576,9 @@ func (t *txRun) runOne(r writeReq) {
 		return
 	}
 	w := t.w
-	if r.projection != projectionRead && r.projection != projectionAppend && r.projection != projectionPreservePlacement && r.projection != projectionPreserveSource && r.projection != projectionPreserveStartGeneration {
+	if r.projection != projectionRead && r.projection != projectionAppend && r.projection != projectionPreservePlacement && r.projection != projectionPreserveSource && r.projection != projectionPreserveStartGeneration && r.projection != projectionPreserveWatermark {
 		w.changeCache = nil
+		w.changeMapPeak = 0
 	}
 	w.changeAppend = r.projection == projectionAppend
 	w.changeAdded = nil
@@ -615,8 +627,11 @@ func (t *txRun) runOne(r writeReq) {
 
 func (t *txRun) commit() {
 	w, s := t.w, t.w.s
-	w.changeCache = nil
 	w.changeAdded = nil
+	defer func() {
+		w.changeCache = nil
+		w.changeMapPeak = 0
+	}()
 	defer w.closeStmts()
 	w.ctx = context.Background()
 	works, err := w.queueFTS()
@@ -627,6 +642,13 @@ func (t *txRun) commit() {
 		err = w.tx.Commit()
 	} else {
 		err = errors.Join(err, w.tx.Rollback())
+	}
+	if err == nil && w.changeCache != nil {
+		s.changeCache = w.changeCache
+		s.changeMapPeak = w.changeMapPeak
+	} else {
+		s.changeCache = nil
+		s.changeMapPeak = 0
 	}
 	if err == nil && works != nil {
 		for i, sh := range s.shards {
@@ -713,10 +735,10 @@ func (s *Store) ShrinkMemory(ctx context.Context) error {
 	if s.readOnly {
 		return nil
 	}
-	err := s.write(ctx, func(w *writeTx) error {
+	err := s.send(ctx, writeReq{ctx: ctx, done: make(chan error, 1), projection: projectionRead, fn: func(w *writeTx) error {
 		_, err := w.tx.ExecContext(w.ctx, `PRAGMA shrink_memory`)
 		return err
-	})
+	}})
 	for _, sh := range s.shards {
 		if _, e := sh.db.ExecContext(ctx, `PRAGMA shrink_memory`); e != nil && err == nil {
 			err = e
@@ -769,6 +791,7 @@ type writeTx struct {
 	fts           ftsPending
 	changeCache   map[int64]*changeCheckpoint
 	changeMapPeak int
+	changeUseSeq  uint64
 	changeAdded   map[int64][]int64
 	changeAppend  bool
 	scrub         bool // a redaction masked rows: compact the FTS shards after commit

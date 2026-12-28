@@ -10,9 +10,14 @@ import (
 	"github.com/flopwire/flopwire/internal/transcript"
 )
 
-// A checkpoint lives only in this writer transaction. ApplyBatch, audited
-// source reads, SavePlacement, EnsureSource, and public StartGeneration preserve
-// it. Every other request and every failed request discards all checkpoints.
+// Checkpoints persist across commits on Store (owned exclusively by the single
+// writer goroutine) and are transferred into writeTx at BeginTx. They are
+// restored only when Commit succeeds. Single-writer ownership of localindex
+// tables is enforced by index.db.lock (shared index.db writes by devicesync
+// touch only devsync_* tables and do not invalidate localindex checkpoints).
+// ApplyBatch, audited source reads, ShrinkMemory, SavePlacement, SaveWatermark,
+// EnsureSource, and public StartGeneration preserve them; every other request
+// and every failed request or failed commit discards all checkpoints.
 const changeCacheBudget int64 = 8 << 20
 const changeCacheGroups = 256
 
@@ -21,7 +26,10 @@ type changeStream struct {
 	state       digest.CommitEvidenceState
 	ordinal, id int64
 }
-type changeCheckpoint struct{ groups map[changeScope]*changeStream }
+type changeCheckpoint struct {
+	groups   map[changeScope]*changeStream
+	lastUsed uint64
+}
 
 // Compare effective stored metadata, including coalesced paths and references.
 // Text-writing upsert branches invalidate before mutation; refresh(nil) keeps
@@ -36,6 +44,51 @@ func (w *writeTx) changeInput(id int64) (string, error) {
 	return input, err
 }
 
+func (w *writeTx) nextChangeUse() uint64 {
+	if w.s != nil {
+		w.s.changeUseSeq++
+		return w.s.changeUseSeq
+	}
+	w.changeUseSeq++
+	return w.changeUseSeq
+}
+
+func (w *writeTx) enforceChangeCacheBudget(keepConv int64) bool {
+	for !w.changeCacheWithinBudget() && len(w.changeCache) > 1 {
+		var victim int64
+		var oldest uint64
+		found := false
+		for id, c := range w.changeCache {
+			if id == keepConv {
+				continue
+			}
+			if !found || c.lastUsed < oldest || (c.lastUsed == oldest && id < victim) {
+				victim, oldest, found = id, c.lastUsed, true
+			}
+		}
+		if !found {
+			break
+		}
+		delete(w.changeCache, victim)
+		// Rebuild when Go's non-shrinking map buckets would inflate the budget
+		// estimate over long uptimes with many evicted conversations.
+		if len(w.changeCache) > 0 && w.changeMapPeak > 2*changeCacheGroups {
+			fresh := make(map[int64]*changeCheckpoint, len(w.changeCache))
+			for id, c := range w.changeCache {
+				fresh[id] = c
+			}
+			w.changeCache = fresh
+			w.changeMapPeak = len(fresh)
+		}
+	}
+	if !w.changeCacheWithinBudget() {
+		w.changeCache = nil
+		w.changeMapPeak = 0
+		return false
+	}
+	return true
+}
+
 func (w *writeTx) keepChangeCheckpoint(conv int64, c *changeCheckpoint) {
 	if !w.changeAppend {
 		return
@@ -44,11 +97,10 @@ func (w *writeTx) keepChangeCheckpoint(conv int64, c *changeCheckpoint) {
 		w.changeCache = map[int64]*changeCheckpoint{}
 		w.changeMapPeak = 0
 	}
+	c.lastUsed = w.nextChangeUse()
 	w.changeCache[conv] = c
 	w.changeMapPeak = max(w.changeMapPeak, len(w.changeCache))
-	if !w.changeCacheWithinBudget() {
-		w.changeCache = nil
-	}
+	w.enforceChangeCacheBudget(conv)
 }
 func (w *writeTx) changeCacheWithinBudget() bool {
 	size := int64(w.changeMapPeak) * 128
@@ -214,9 +266,11 @@ func (w *writeTx) readFreshChangeRows(conv int64, ids []int64) ([]changeNewRow, 
 // mutation, so validating a hit never scans the retained prefix.
 func (w *writeTx) extendChangeEvents(conv int64, c *changeCheckpoint) (bool, error) {
 	// Bound the transient list of fresh tool-row IDs; ordinary transcript rows
-	// never enter this list. Over-budget requests use the existing full replay.
-	if len(w.changeAdded[conv]) > 4096 || !w.changeCacheWithinBudget() {
+	// never enter this list. Over-budget requests evict cold conversations first;
+	// only if conv itself still exceeds budget do we fall back to full replay.
+	if len(w.changeAdded[conv]) > 4096 || !w.enforceChangeCacheBudget(conv) {
 		w.changeCache = nil
+		w.changeMapPeak = 0
 		return false, nil
 	}
 	fresh, err := w.readFreshChangeRows(conv, w.changeAdded[conv])
@@ -299,9 +353,8 @@ func (w *writeTx) extendChangeEvents(conv int64, c *changeCheckpoint) (bool, err
 		}
 		g.ordinal, g.id = r.m.Ordinal, r.id
 	}
-	// Budget exhaustion discards the tentative state before any delta is stored.
-	if !w.changeCacheWithinBudget() {
-		w.changeCache = nil
+	// Budget exhaustion evicts cold conversations before discarding conv's state.
+	if !w.enforceChangeCacheBudget(conv) {
 		return false, nil
 	}
 	keys := map[string]bool{}
@@ -330,9 +383,8 @@ func (w *writeTx) extendChangeEvents(conv int64, c *changeCheckpoint) (bool, err
 			return false, err
 		}
 	}
+	c.lastUsed = w.nextChangeUse()
 	delete(w.changeAdded, conv)
-	if !w.changeCacheWithinBudget() {
-		w.changeCache = nil
-	}
+	w.enforceChangeCacheBudget(conv)
 	return true, nil
 }

@@ -391,3 +391,89 @@ func TestCloudPushRechecksTheTurnBeforePushing(t *testing.T) {
 	b.listCloud(ctx) // the next listing
 	waitFor(t, "the push once a turn runs", func() bool { return len(fc.pushed()) == 1 })
 }
+
+type failingCloud struct {
+	agent string
+	mu    sync.Mutex
+	calls int
+	err   error
+	list  []vendorcloud.Session
+}
+
+func (f *failingCloud) Agent() string { return f.agent }
+
+func (f *failingCloud) List(context.Context) ([]vendorcloud.Session, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if f.err != nil {
+		return nil, f.err
+	}
+	return slices.Clone(f.list), nil
+}
+
+func (f *failingCloud) Push(context.Context, string, string) (vendorcloud.Pushed, error) {
+	return vendorcloud.Pushed{}, nil
+}
+
+func (f *failingCloud) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+func TestCloudListBackoffOnRepeatedFailure(t *testing.T) {
+	var mu sync.Mutex
+	now := time.Now()
+	clock := func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	advance := func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
+
+	bad := &failingCloud{agent: "devin", err: errors.New("not logged in")}
+	good := &fakeCloud{agent: "claude", list: []vendorcloud.Session{cloudSess("session_01ok", false)}}
+	cfg := testConfig(nil, nil)
+	cfg.Now = clock
+	cfg.Cloud, cfg.CloudEvery = []vendorcloud.Adapter{bad, good}, 20*time.Second
+	b := openBus(t, filepath.Join(t.TempDir(), "bus.db"), cfg, &presenceSrc{})
+
+	// First attempt fails -> backoff = 20s.
+	b.listCloud(ctx)
+	if bad.count() != 1 || len(b.CloudSessions()) != 1 {
+		t.Fatalf("after attempt 1: bad=%d goodSessions=%d", bad.count(), len(b.CloudSessions()))
+	}
+	// Before 20s elapses, bad is skipped while good still refreshes.
+	advance(10 * time.Second)
+	good.set(cloudSess("session_02ok", false))
+	b.listCloud(ctx)
+	if bad.count() != 1 {
+		t.Fatalf("bad retried early before backoff: calls=%d", bad.count())
+	}
+	if len(b.CloudSessions()) != 1 || b.CloudSessions()[0].SessionID != "session_02ok" {
+		t.Fatalf("healthy sibling delayed: %+v", b.CloudSessions())
+	}
+	// At 20s, bad retries and fails -> backoff doubles to 40s.
+	advance(10 * time.Second)
+	b.listCloud(ctx)
+	if bad.count() != 2 {
+		t.Fatalf("bad did not retry after 20s: calls=%d", bad.count())
+	}
+	advance(39 * time.Second)
+	b.listCloud(ctx)
+	if bad.count() != 2 {
+		t.Fatalf("bad retried before doubled 40s backoff: calls=%d", bad.count())
+	}
+	// At 40s, bad recovers -> backoff resets to 0.
+	bad.mu.Lock()
+	bad.err = nil
+	bad.list = []vendorcloud.Session{{Agent: "devin", ID: "devin_01ok"}}
+	bad.mu.Unlock()
+	advance(1 * time.Second)
+	b.listCloud(ctx)
+	if bad.count() != 3 {
+		t.Fatalf("bad did not retry at 40s: calls=%d", bad.count())
+	}
+	// Immediately after recovery, periodic calls are not backed off.
+	b.listCloud(ctx)
+	if bad.count() != 4 {
+		t.Fatalf("backoff did not reset after recovery: calls=%d", bad.count())
+	}
+}

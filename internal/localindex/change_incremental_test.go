@@ -1,9 +1,12 @@
 package localindex
 
 import (
+	"context"
 	"crypto/sha256"
+	"database/sql"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -599,5 +602,393 @@ func TestChangeFreshTrackingIncludesOnlyToolRows(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestChangeCachePersistsAcrossCommits(t *testing.T) {
+	fast, full := openTest(t, DetailColumn), openTest(t, DetailColumn)
+	a := source(t, fast, transcript.AgentClaude, "/p/persist.jsonl")
+	b := source(t, full, transcript.AgentClaude, "/p/persist.jsonl")
+
+	if _, err := fast.ApplyBatch(ctx, Batch{
+		SourceID:      a.ID,
+		Generation:    1,
+		Conversations: []*transcript.Conversation{{Agent: transcript.AgentClaude, SessionID: "persist", Cwd: "/repo"}},
+		Messages:      changePair("persist", 0, "abcdef0"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := fast.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var cp1 *changeCheckpoint
+	if err := fast.readSources(ctx, func(_ context.Context, _ dbtx) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := fast.send(ctx, writeReq{ctx: ctx, done: make(chan error, 1), projection: projectionRead, fn: func(w *writeTx) error {
+		cp1 = w.changeCache[1]
+		return nil
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if cp1 == nil {
+		t.Fatal("checkpoint did not persist across commit")
+	}
+
+	if _, err := fast.ApplyBatch(ctx, Batch{
+		SourceID:   a.ID,
+		Generation: 1,
+		Messages:   changePair("persist", 1, "1234567"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := fast.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var cp2 *changeCheckpoint
+	if err := fast.send(ctx, writeReq{ctx: ctx, done: make(chan error, 1), projection: projectionRead, fn: func(w *writeTx) error {
+		cp2 = w.changeCache[1]
+		return nil
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if cp2 != cp1 {
+		t.Fatalf("second committed ApplyBatch did not reuse checkpoint: got %p, want %p", cp2, cp1)
+	}
+
+	if _, err := full.ApplyBatch(ctx, Batch{
+		SourceID:      b.ID,
+		Generation:    1,
+		Conversations: []*transcript.Conversation{{Agent: transcript.AgentClaude, SessionID: "persist", Cwd: "/repo"}},
+		Messages:      append(changePair("persist", 0, "abcdef0"), changePair("persist", 1, "1234567")...),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := full.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var fastSnap, fullSnap []string
+	if err := fast.write(ctx, func(w *writeTx) error { var err error; fastSnap, err = projectionSnapshot(w); return err }); err != nil {
+		t.Fatal(err)
+	}
+	if err := full.write(ctx, func(w *writeTx) error { var err error; fullSnap, err = projectionSnapshot(w); return err }); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(fastSnap, fullSnap) {
+		t.Fatalf("projection mismatch\nfast %v\nfull %v", fastSnap, fullSnap)
+	}
+}
+
+func TestChangeCacheSurvivesConcurrentDevsyncWrites(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "index.db")
+	s, err := Open(path, Options{DeferCommit: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	src := source(t, s, transcript.AgentClaude, "/p/devsync.jsonl")
+	if _, err := s.ApplyBatch(ctx, Batch{
+		SourceID:      src.ID,
+		Generation:    1,
+		Conversations: []*transcript.Conversation{{Agent: transcript.AgentClaude, SessionID: "ds", Cwd: "/repo"}},
+		Messages:      changePair("ds", 0, "abcdef0"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var cp1 *changeCheckpoint
+	if err := s.send(ctx, writeReq{ctx: ctx, done: make(chan error, 1), projection: projectionRead, fn: func(w *writeTx) error {
+		cp1 = w.changeCache[1]
+		return nil
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if cp1 == nil {
+		t.Fatal("missing initial checkpoint")
+	}
+
+	// Mirror devicesync.Store writing to devsync_* tables on a separate connection
+	// to the same index.db file. That bumps SQLite's data_version, which must NOT
+	// invalidate localindex's checkpoints.
+	syncDB, err := sql.Open("sqlite", "file:"+path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syncDB.Close()
+	if _, err := syncDB.Exec(`CREATE TABLE IF NOT EXISTS devsync_schedule_hints(path TEXT PRIMARY KEY, value TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := syncDB.Exec(`INSERT OR REPLACE INTO devsync_schedule_hints(path, value) VALUES('/p/devsync.jsonl', 'v1')`); err != nil {
+		t.Fatal(err)
+	}
+
+	var seen *changeCheckpoint
+	if err := s.send(ctx, writeReq{ctx: ctx, done: make(chan error, 1), projection: projectionRead, fn: func(w *writeTx) error {
+		seen = w.changeCache[1]
+		return nil
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if seen != cp1 {
+		t.Fatalf("devsync write invalidated cached checkpoint: got %p, want %p", seen, cp1)
+	}
+	if _, err := s.ApplyBatch(ctx, Batch{
+		SourceID:   src.ID,
+		Generation: 1,
+		Messages:   changePair("ds", 1, "1234567"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var cp2 *changeCheckpoint
+	var fastSnap, replaySnap []string
+	if err := s.send(ctx, writeReq{ctx: ctx, done: make(chan error, 1), projection: projectionRead, fn: func(w *writeTx) error {
+		cp2 = w.changeCache[1]
+		var err error
+		fastSnap, err = projectionSnapshot(w)
+		return err
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if cp2 != cp1 {
+		t.Fatalf("ApplyBatch after devsync write missed cached checkpoint: got %p, want %p", cp2, cp1)
+	}
+	if err := s.write(ctx, func(w *writeTx) error {
+		if err := w.replayChangeEvents(1); err != nil {
+			return err
+		}
+		var err error
+		replaySnap, err = projectionSnapshot(w)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(fastSnap, replaySnap) {
+		t.Fatalf("projection mismatch after devsync write\nfast %v\nreplay %v", fastSnap, replaySnap)
+	}
+}
+
+func TestChangeCacheInvalidatedOnCommitError(t *testing.T) {
+	s := openTest(t, DetailColumn)
+	src := source(t, s, transcript.AgentClaude, "/p/commit-err.jsonl")
+	if _, err := s.ApplyBatch(ctx, Batch{
+		SourceID:      src.ID,
+		Generation:    1,
+		Conversations: []*transcript.Conversation{{Agent: transcript.AgentClaude, SessionID: "cerr", Cwd: "/repo"}},
+		Messages:      changePair("cerr", 0, "abcdef0"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var cp1 *changeCheckpoint
+	if err := s.send(ctx, writeReq{ctx: ctx, done: make(chan error, 1), projection: projectionRead, fn: func(w *writeTx) error {
+		cp1 = w.changeCache[1]
+		return nil
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if cp1 == nil {
+		t.Fatal("missing initial checkpoint")
+	}
+
+	testHookCommit = func() error { return errIncrementalInjected }
+	t.Cleanup(func() { testHookCommit = nil })
+	_, _ = s.ApplyBatch(ctx, Batch{
+		SourceID:   src.ID,
+		Generation: 1,
+		Messages:   changePair("cerr", 1, "1234567"),
+	})
+	if err := s.Sync(ctx); !errors.Is(err, errIncrementalInjected) {
+		t.Fatalf("Sync err = %v, want %v", err, errIncrementalInjected)
+	}
+	testHookCommit = nil
+
+	var afterErr *changeCheckpoint
+	if err := s.send(ctx, writeReq{ctx: ctx, done: make(chan error, 1), projection: projectionRead, fn: func(w *writeTx) error {
+		afterErr = w.changeCache[1]
+		return nil
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if afterErr != nil {
+		t.Fatalf("failed commit retained checkpoint: %p", afterErr)
+	}
+	if _, err := s.ApplyBatch(ctx, Batch{
+		SourceID:   src.ID,
+		Generation: 1,
+		Messages:   changePair("cerr", 1, "1234567"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var got, want []string
+	if err := s.send(ctx, writeReq{ctx: ctx, done: make(chan error, 1), projection: projectionRead, fn: func(w *writeTx) error {
+		var err error
+		got, err = projectionSnapshot(w)
+		return err
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.write(ctx, func(w *writeTx) error {
+		if err := w.replayChangeEvents(1); err != nil {
+			return err
+		}
+		var err error
+		want, err = projectionSnapshot(w)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("projection mismatch after commit error\ngot %v\nwant %v", got, want)
+	}
+}
+
+func TestChangeCachePreservedByShrinkMemoryAndSaveWatermark(t *testing.T) {
+	s := openTest(t, DetailColumn)
+	src := source(t, s, transcript.AgentClaude, "/p/preserve.jsonl")
+	if _, err := s.ApplyBatch(ctx, Batch{
+		SourceID:      src.ID,
+		Generation:    1,
+		Conversations: []*transcript.Conversation{{Agent: transcript.AgentClaude, SessionID: "pres", Cwd: "/repo"}},
+		Messages:      changePair("pres", 0, "abcdef0"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var cp1 *changeCheckpoint
+	if err := s.send(ctx, writeReq{ctx: ctx, done: make(chan error, 1), projection: projectionRead, fn: func(w *writeTx) error {
+		cp1 = w.changeCache[1]
+		return nil
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if cp1 == nil {
+		t.Fatal("missing initial checkpoint")
+	}
+
+	if err := s.ShrinkMemory(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveWatermark(ctx, src.ID, transcript.Watermark{Offset: 100, LineNo: 2}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var cp2 *changeCheckpoint
+	if err := s.send(ctx, writeReq{ctx: ctx, done: make(chan error, 1), projection: projectionRead, fn: func(w *writeTx) error {
+		cp2 = w.changeCache[1]
+		return nil
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if cp2 != cp1 {
+		t.Fatalf("ShrinkMemory/SaveWatermark discarded checkpoint: got %p, want %p", cp2, cp1)
+	}
+
+	if _, err := s.ApplyBatch(ctx, Batch{
+		SourceID:   src.ID,
+		Generation: 1,
+		Messages:   changePair("pres", 1, "1234567"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var cp3 *changeCheckpoint
+	if err := s.send(ctx, writeReq{ctx: ctx, done: make(chan error, 1), projection: projectionRead, fn: func(w *writeTx) error {
+		cp3 = w.changeCache[1]
+		return nil
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if cp3 != cp1 {
+		t.Fatalf("ApplyBatch after ShrinkMemory/SaveWatermark missed checkpoint: got %p, want %p", cp3, cp1)
+	}
+}
+
+func TestChangeCacheEvictsLRUInsteadOfClearingAll(t *testing.T) {
+	s := openTest(t, DetailColumn)
+	src := source(t, s, transcript.AgentClaude, "/p/lru.jsonl")
+
+	// Seed conversation 1 (the hot conversation).
+	if _, err := s.ApplyBatch(ctx, Batch{
+		SourceID:      src.ID,
+		Generation:    1,
+		Conversations: []*transcript.Conversation{{Agent: transcript.AgentClaude, SessionID: "hot", Cwd: "/repo"}},
+		Messages:      changePair("hot", 0, "abcdef0"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var hotCP *changeCheckpoint
+	if err := s.send(ctx, writeReq{ctx: ctx, done: make(chan error, 1), projection: projectionRead, fn: func(w *writeTx) error {
+		hotCP = w.changeCache[1]
+		return nil
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if hotCP == nil {
+		t.Fatal("missing hot checkpoint")
+	}
+
+	// Add more than changeCacheGroups cold conversations, periodically touching hot.
+	for i := 1; i <= changeCacheGroups+10; i++ {
+		sess := fmt.Sprintf("cold-%d", i)
+		if _, err := s.ApplyBatch(ctx, Batch{
+			SourceID:      src.ID,
+			Generation:    1,
+			Conversations: []*transcript.Conversation{{Agent: transcript.AgentClaude, SessionID: sess, Cwd: "/repo"}},
+			Messages:      changePair(sess, 0, "abcdef0"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if i%50 == 0 {
+			if _, err := s.ApplyBatch(ctx, Batch{
+				SourceID:   src.ID,
+				Generation: 1,
+				Messages:   changePair("hot", i, "1234567"),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := s.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var gotHot *changeCheckpoint
+	var gotCold1 *changeCheckpoint
+	var cacheLen int
+	if err := s.send(ctx, writeReq{ctx: ctx, done: make(chan error, 1), projection: projectionRead, fn: func(w *writeTx) error {
+		cacheLen = len(w.changeCache)
+		gotHot = w.changeCache[1]
+		gotCold1 = w.changeCache[2]
+		return nil
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if gotHot != hotCP {
+		t.Fatalf("LRU eviction discarded hot conversation checkpoint: got %p, want %p", gotHot, hotCP)
+	}
+	if gotCold1 != nil {
+		t.Fatalf("expected oldest cold conversation to be evicted")
+	}
+	if cacheLen == 0 || cacheLen > changeCacheGroups {
+		t.Fatalf("unexpected cache size after eviction: %d (max %d)", cacheLen, changeCacheGroups)
 	}
 }

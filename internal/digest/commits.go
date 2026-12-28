@@ -77,6 +77,10 @@ func readGit(line, base string) (gitCall, bool) {
 	if !ok {
 		return gitCall{}, false
 	}
+	return readGitSegs(segs, base), true
+}
+
+func readGitSegs(segs []seg, base string) gitCall {
 	var g gitCall
 	where := base
 	commitAt, lastMover := -1, -1
@@ -169,7 +173,7 @@ func readGit(line, base string) (gitCall, bool) {
 	}
 	g.commitLast = commitAt >= 0 && lastMover == commitAt
 	g.end = where
-	return g, true
+	return g
 }
 
 // stripPrefix drops leading variable assignments and command prefixes
@@ -187,7 +191,7 @@ func stripPrefix(w []string) []string {
 			}
 		case w[0] == "command" || w[0] == "time" || w[0] == "nohup" || w[0] == "sudo" || w[0] == "exec":
 			w = w[1:]
-		case assignment.MatchString(w[0]):
+		case isShellAssignment(w[0]):
 			w = w[1:]
 		default:
 			return w
@@ -196,7 +200,25 @@ func stripPrefix(w []string) []string {
 	return w
 }
 
-var assignment = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
+func isShellAssignment(s string) bool {
+	if len(s) < 2 {
+		return false
+	}
+	c := s[0]
+	if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '_') {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c = s[i]
+		if c == '=' {
+			return true
+		}
+		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_') {
+			return false
+		}
+	}
+	return false
+}
 
 // gitArgs splits git's global options from its subcommand: the -C
 // directory (joined when repeated), the subcommand and its arguments.
@@ -646,24 +668,44 @@ type callGit struct {
 	ends [][2]string
 }
 
+type parsedShellCmd struct {
+	cmd  shellCmd
+	segs []seg
+	ok   bool
+}
+
+func parseShellCmds(cmds []shellCmd) []parsedShellCmd {
+	out := make([]parsedShellCmd, len(cmds))
+	for i, c := range cmds {
+		segs, ok := splitShell(c.line)
+		out[i] = parsedShellCmd{cmd: c, segs: segs, ok: ok}
+	}
+	return out
+}
+
 // readCall reads a shell call's command lines. ok is false when one does
 // not parse.
 func readCall(cmds []shellCmd) (callGit, bool) {
+	return readCallParsed(parseShellCmds(cmds))
+}
+
+func readCallParsed(parsed []parsedShellCmd) (callGit, bool) {
 	var c callGit
 	commitLine, moverLine := -1, -1
 	commitLast := false // the commit line's last HEAD move was its commit
-	for k, sc := range cmds {
-		g, ok := readGit(sc.line, sc.cwd)
-		if !ok {
+	for k, p := range parsed {
+		if !p.ok {
 			return callGit{}, false
 		}
+		sc := p.cmd
+		g := readGitSegs(p.segs, sc.cwd)
 		c.ends = append(c.ends, [2]string{sc.cwd, g.end})
 		known := sc.exit != nil
 		zero := known && *sc.exit == 0
 		if g.printed && !c.printed {
 			c.printed, c.pwhere = true, g.pwhere
 		}
-		if g.reveal != "" && (k == len(cmds)-1 || g.reveal == revPush) && (g.reveal != revLog || len(cmds) == 1) {
+		if g.reveal != "" && (k == len(parsed)-1 || g.reveal == revPush) && (g.reveal != revLog || len(parsed) == 1) {
 			self, use := g.self, true
 			switch {
 			case g.self:
@@ -691,7 +733,7 @@ func readCall(cmds []shellCmd) (callGit, bool) {
 			case !g.sure:
 			case zero:
 				c.commit = okExit
-			case !known && len(cmds) == 1:
+			case !known && len(parsed) == 1:
 				c.commit = okResult
 			}
 		}
