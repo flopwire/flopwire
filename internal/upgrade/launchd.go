@@ -127,6 +127,9 @@ func restartLaunchd(ctx context.Context, binary string, env launchdEnv) (string,
 	plistQuoted := shellQuote(info.plistPath)
 	if env.validatePlist != nil {
 		if out, err := env.validatePlist(ctx, info.plistPath); err != nil {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
 			return "", fmt.Errorf("invalid launchd plist %s (running agent left untouched): %w", plistQuoted, launchctlErr("plutil -lint "+plistQuoted, out, err))
 		}
 	}
@@ -198,7 +201,7 @@ func restartLaunchd(ctx context.Context, binary string, env launchdEnv) (string,
 	}
 
 	if err := verifyLaunchdRunning(reloadCtx, svc, env); err != nil {
-		return "", fmt.Errorf("%w; recover with: launchctl bootstrap %s %s", err, domain, plistQuoted)
+		return "", fmt.Errorf("%w; check ~/Library/Logs/flopwire-agent.log, then reload with: launchctl bootout %s && launchctl bootstrap %s %s", err, svc, domain, plistQuoted)
 	}
 
 	return fmt.Sprintf("restarted the device agent (launchd %s)", launchdLabel), nil

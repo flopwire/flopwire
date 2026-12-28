@@ -18,16 +18,17 @@ import (
 // (which pins the old ad-hoc-signed binary's cdhash); `launchctl
 // kickstart -k` alone leaves the job failing with OS_REASON_CODESIGNING.
 func RestartLaunchd(ctx context.Context, binary string) (string, error) {
-	// Guard against SIGHUP (e.g. dropped SSH session) killing the process
-	// in the gap between launchctl bootout and launchctl bootstrap.
-	hup := make(chan os.Signal, 1)
-	signal.Notify(hup, syscall.SIGHUP)
-	defer signal.Stop(hup)
+	// Guard against SIGHUP (e.g. dropped SSH session) and repeated
+	// SIGINT/SIGTERM killing the process in the gap between launchctl
+	// bootout and launchctl bootstrap.
+	sig := make(chan os.Signal, 2)
+	signal.Notify(sig, syscall.SIGHUP, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sig)
 
 	return restartLaunchd(ctx, binary, launchdEnv{
 		uid: os.Getuid(),
 		run: func(ctx context.Context, args ...string) ([]byte, error) {
-			return exec.CommandContext(ctx, "launchctl", args...).CombinedOutput()
+			return newIsolatedCmd(ctx, "launchctl", args...).CombinedOutput()
 		},
 		validatePlist: func(ctx context.Context, path string) ([]byte, error) {
 			return exec.CommandContext(ctx, "plutil", "-lint", path).CombinedOutput()

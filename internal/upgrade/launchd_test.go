@@ -408,6 +408,26 @@ func TestRestartLaunchdBootoutEdgeCases(t *testing.T) {
 }
 
 func TestRestartLaunchdInvalidPlistAndBootstrapExit5Cases(t *testing.T) {
+	t.Run("canceled during plutil returns context error", func(t *testing.T) {
+		clock := newFakeLaunchdClock()
+		ctx, cancel := context.WithCancel(context.Background())
+		env := fakeEnv(clock, true, func(_ context.Context, args ...string) ([]byte, error) {
+			if args[0] == "print" {
+				return []byte(fullLaunchdPrintFixture), nil
+			}
+			t.Fatalf("unexpected call after cancel: %v", args)
+			return nil, nil
+		})
+		env.validatePlist = func(context.Context, string) ([]byte, error) {
+			cancel()
+			return nil, errors.New("signal: killed")
+		}
+		_, err := restartLaunchd(ctx, "/Users/gary/.local/bin/flopwire", env)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	})
+
 	t.Run("invalid plist stops before bootout", func(t *testing.T) {
 		clock := newFakeLaunchdClock()
 		var calls [][]string
@@ -682,7 +702,9 @@ func TestRestartLaunchdErrors(t *testing.T) {
 		if err == nil ||
 			!strings.Contains(err.Error(), "state = spawn scheduled") ||
 			!strings.Contains(err.Error(), "last exit reason = OS_REASON_CODESIGNING") ||
-			!strings.Contains(err.Error(), "last exit code = -9") {
+			!strings.Contains(err.Error(), "last exit code = -9") ||
+			!strings.Contains(err.Error(), "flopwire-agent.log") ||
+			!strings.Contains(err.Error(), "launchctl bootout gui/501/com.flopwire.agent && launchctl bootstrap gui/501 '/Users/gary/Library/LaunchAgents/com.flopwire.agent.plist'") {
 			t.Fatalf("post-bootstrap health err=%v", err)
 		}
 	})

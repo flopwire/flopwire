@@ -87,10 +87,10 @@ restart_launchd() {
       fi
     fi
 
-    # Defer termination signals between bootout and bootstrap so the agent
-    # is not left unloaded if the caller is interrupted mid-reload.
-    rd_interrupted=0
-    trap 'rd_interrupted=1' HUP INT TERM
+    # Ignore termination signals between bootout and bootstrap. Children
+    # (launchctl, sleep) inherit ignored signals, so process-group
+    # SIGINT/SIGHUP cannot leave the agent unloaded mid-reload.
+    trap '' HUP INT TERM
 
     rd_unloaded=0
     if rd_err=$(launchctl bootout "$rd_target" 2>&1); then
@@ -166,12 +166,9 @@ restart_launchd() {
 
     trap 'exit 130' HUP INT TERM
     if ! verify_launchd_running; then
-      fail "device agent ($rd_target) did not reach running state ($rd_status_err); recover with: launchctl bootstrap $rd_domain $rd_plist_q"
+      fail "device agent ($rd_target) did not reach running state ($rd_status_err); check ~/Library/Logs/flopwire-agent.log, then reload with: launchctl bootout $rd_target && launchctl bootstrap $rd_domain $rd_plist_q"
     fi
     printf 'restarted the device agent (launchd com.flopwire.agent)\n'
-    if [ "$rd_interrupted" -ne 0 ]; then
-      exit 130
-    fi
   else
     if ! rd_err=$(launchctl kickstart -k "$rd_target" 2>&1); then
       fail "launchctl kickstart -k $rd_target failed: $rd_err (plist path unavailable for full bootout/bootstrap reload)"

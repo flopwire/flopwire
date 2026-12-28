@@ -87,10 +87,14 @@ emit_svc() {
   props="${2:-runatload | inferred program}"
   prog="${3:-$LAUNCHCTL_PROGRAM}"
   pl="${4:-$LAUNCHCTL_PLIST}"
+  reason="${5:-}"
+  code="${6:-}"
   printf 'gui/501/com.flopwire.agent = {\n'
   [ -n "$pl" ] && printf '\tpath = %s\n' "$pl"
   printf '\tprogram = %s\n' "$prog"
   printf '\tstate = %s\n' "$state"
+  [ -n "$reason" ] && printf '\tlast exit reason = %s\n' "$reason"
+  [ -n "$code" ] && printf '\tlast exit code = %s\n' "$code"
   printf '\tproperties = %s\n' "$props"
   printf '}\n'
 }
@@ -120,6 +124,18 @@ case "${1:-}" in
         emit_svc running "runatload"
         exit 0
         ;;
+      not_running)
+        if [ "$bootstrapped" -eq 1 ]; then
+          emit_svc "spawn scheduled" "runatload" "$LAUNCHCTL_PROGRAM" "$LAUNCHCTL_PLIST" "OS_REASON_CODESIGNING" "-9"
+          exit 0
+        fi
+        if [ "$print_count" -eq 1 ]; then
+          emit_svc running "runatload"
+          exit 0
+        fi
+        echo "Could not find service" >&2
+        exit 113
+        ;;
       already_loaded)
         if [ "$print_count" -eq 2 ]; then
           echo "Could not find service" >&2
@@ -136,7 +152,7 @@ case "${1:-}" in
         echo "Could not find service" >&2
         exit 113
         ;;
-      reload)
+      reload | pgroup_sigint)
         if [ "$bootstrapped" -eq 1 ] || [ "$print_count" -le 2 ]; then
           emit_svc running "runatload | inferred program"
           exit 0
@@ -163,7 +179,13 @@ case "${1:-}" in
         : >"$LAUNCHCTL_STATE/bootstrapped"
         exit 0
         ;;
-      no_runatload)
+      pgroup_sigint)
+        : >"$LAUNCHCTL_STATE/marker"
+        sleep 0.25
+        : >"$LAUNCHCTL_STATE/bootstrapped"
+        exit 0
+        ;;
+      no_runatload | not_running)
         : >"$LAUNCHCTL_STATE/bootstrapped"
         exit 0
         ;;
@@ -288,5 +310,63 @@ if out=$(run_launchd_case unload_timeout unload_timeout "$plist_spaced" 0 2>&1);
   exit 1
 fi
 case "$out" in *"still loaded"*"wait until 'launchctl print"*"'$plist_spaced'"*) ;; *) echo "unload_timeout: $out" >&2; exit 1 ;; esac
+
+# 9. Post-bootstrap non-running state reports last exit reason and bootout+bootstrap recovery.
+if out=$(run_launchd_case not_running not_running "$plist_spaced" 0 2>&1); then
+  echo "not_running: expected failure: $out" >&2
+  exit 1
+fi
+case "$out" in *"OS_REASON_CODESIGNING"*"flopwire-agent.log"*"launchctl bootout"*"launchctl bootstrap"*"'$plist_spaced'"*) ;; *) echo "not_running: $out" >&2; exit 1 ;; esac
+
+# 10. Process-group SIGINT/SIGHUP during child launchctl bootstrap still completes reload.
+if command -v python3 >/dev/null 2>&1; then
+  mkdir -p "$tmp/launchd/pgroup_sigint"
+  python3 - "$repo/landing/install.sh" "$tmp/launchd/pgroup_sigint" "$tmp/stubbin" "$tmp/darwin" "$plist_spaced" "$tmp/bin/flopwire" <<'PY'
+import os, signal, subprocess, sys, time
+
+script, case_dir, stubbin, dl_base, plist, prog = sys.argv[1:]
+marker = os.path.join(case_dir, "marker")
+env = os.environ.copy()
+env.pop("FLOPWIRE_NO_RESTART", None)
+env.update({
+    "PATH": f"{stubbin}:/usr/bin:/bin",
+    "FLOPWIRE_DOWNLOAD_BASE": f"file://{dl_base}",
+    "FLOPWIRE_VERSION": "v9.9.8",
+    "FLOPWIRE_LAUNCHD_POLL_SEC": "0.01",
+    "FLOPWIRE_LAUNCHD_UNLOAD_MAX": "3",
+    "FLOPWIRE_LAUNCHD_BOOTSTRAP_MAX": "3",
+    "FLOPWIRE_LAUNCHD_RUN_MAX": "3",
+    "LAUNCHCTL_LOG": os.path.join(case_dir, "calls"),
+    "LAUNCHCTL_STATE": case_dir,
+    "LAUNCHCTL_PLIST": plist,
+    "LAUNCHCTL_PROGRAM": prog,
+    "LAUNCHCTL_MODE": "pgroup_sigint",
+    "PLUTIL_FAIL": "0",
+})
+proc = subprocess.Popen(
+    [os.environ.get("TEST_SHELL", "sh"), script],
+    env=env,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    start_new_session=True,
+)
+deadline = time.monotonic() + 5.0
+while not os.path.exists(marker):
+    if time.monotonic() > deadline or proc.poll() is not None:
+        out = proc.communicate()[0]
+        raise SystemExit(f"pgroup_sigint: marker never appeared (rc={proc.returncode}): {out}")
+    time.sleep(0.01)
+os.killpg(proc.pid, signal.SIGINT)
+os.killpg(proc.pid, signal.SIGHUP)
+out = proc.communicate(timeout=10)[0]
+if proc.returncode != 0:
+    raise SystemExit(f"pgroup_sigint: rc={proc.returncode}: {out}")
+if "restarted the device agent (launchd com.flopwire.agent)" not in out:
+    raise SystemExit(f"pgroup_sigint: unexpected output: {out}")
+if not os.path.exists(os.path.join(case_dir, "bootstrapped")):
+    raise SystemExit(f"pgroup_sigint: bootstrap did not finish: {out}")
+PY
+fi
 
 echo "install_test: ok"
