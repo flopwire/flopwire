@@ -369,6 +369,77 @@ func TestCapturedClaudeChildrenSchedulerEscapedParentAndMalformedSpec(t *testing
 	}
 }
 
+func TestCapturedClaudeChildrenRepoSentNullEscapeDoesNotBypassPrefilter(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "index.db")
+	counter := perfguard.CountSQLite(t, "file:"+path+"?")
+	s, err := Open(path, Options{DeviceID: "local-device", DeferCommit: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	const parent = "12345678-abcd-4321-9876-123456789abc"
+	root := "/synthetic/projects"
+	if err := s.write(ctx, func(w *writeTx) error {
+		for _, stmt := range []string{
+			`CREATE TABLE devsync_sources(id INTEGER PRIMARY KEY,path TEXT,spec TEXT,generation INTEGER)`,
+			`CREATE TABLE devsync_gens(source_id INTEGER,generation INTEGER,size INTEGER,PRIMARY KEY(source_id,generation))`,
+		} {
+			if _, err := w.exec(stmt); err != nil {
+				return err
+			}
+		}
+		for i := range 1024 {
+			p := fmt.Sprintf("%s/project/session-%d.jsonl", root, i)
+			spec := fmt.Sprintf(`{"Agent":"claude","StorageKind":"jsonl_append","Parser":"claude@1","SessionKey":"session-%d","RepoSent":"/repo\u0000remote"}`, i)
+			if _, err := w.exec(`INSERT INTO devsync_sources VALUES(?,?,?,0)`, i+1, p, spec); err != nil {
+				return err
+			}
+			if _, err := w.exec(`INSERT INTO devsync_gens VALUES(?,0,9)`, i+1); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	counter.Reset()
+	cost := perfguard.MeasureSQLite(counter, func() {
+		got, err := s.CapturedClaudeChildrenForParents(ctx, map[string][]string{parent: {root}})
+		if err != nil || len(got) != 0 {
+			t.Fatalf("relations=%v error=%v", got, err)
+		}
+	})
+	t.Logf("1024 RepoSent \\u0000 nonchildren: %s", cost.String())
+	// With \u0000 stripped before checking for \u escapes, none of the 1024
+	// nonchildren probe devsync_gens.
+	if cost.SQLitePages > 512 {
+		t.Fatalf("RepoSent \\u0000 bypassed prefilter: %s", cost.String())
+	}
+	// Escaped "sub\u0061gents" must still be matched.
+	if err := s.write(ctx, func(w *writeTx) error {
+		spec, _ := json.Marshal(map[string]any{
+			"Agent": "claude", "StorageKind": "companion", "Parser": "claude@1",
+			"Parent": root + "/project/" + strings.ToUpper(parent) + "/subagents/agent-escaped.jsonl",
+			"RepoSent": "/repo\x00remote",
+		})
+		escaped := strings.Replace(string(spec), "subagents", `sub\u0061gents`, 1)
+		if _, err := w.exec(`INSERT INTO devsync_sources VALUES(2000,'/unrelated/companion.txt',?,0)`, escaped); err != nil {
+			return err
+		}
+		_, err := w.exec(`INSERT INTO devsync_gens VALUES(2000,0,9)`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.CapturedClaudeChildrenForParents(ctx, map[string][]string{parent: {root}})
+	if err != nil || !reflect.DeepEqual(got[parent], []string{"agent-escaped"}) {
+		t.Fatalf("escaped companion with RepoSent null=%v error=%v", got, err)
+	}
+}
+
 func TestCapturedClaudeChildrenSchedulerQueryPlan(t *testing.T) {
 	s := openEvidenceTest(t)
 	if err := s.write(ctx, func(w *writeTx) error {

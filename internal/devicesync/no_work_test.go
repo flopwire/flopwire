@@ -303,3 +303,141 @@ func TestMetadataOnlyTouchDoesNotStartNewGeneration(t *testing.T) {
 		t.Fatalf("same-size byte edit stayed at gen %d, want 1", srcEdited.Gen)
 	}
 }
+
+func TestSchedulerNoWorkAlreadyVanished(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{"vanished_sealed", true},
+		{"vanished_with_acked_tail", true},
+		{"vanished_never_captured", true},
+		{"recreated_on_disk", false},
+		{"vanished_tail_unacked", false},
+		{"vanished_pending_old_gen", false},
+		{"vanished_lost", false},
+		{"vanished_protected", false},
+		{"vanished_metadata_changed", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now()
+			e := newEnv(t, Config{Now: func() time.Time { return now }, SealAfter: time.Hour}, 1<<20)
+			ctx := context.Background()
+			sp := e.spec("vanished.jsonl", transcript.StorageJSONLAppend)
+			appendFile(t, sp.Path, []byte(`{"n":1}`+"\n"))
+			if err := e.sy.Sync(ctx, sp); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(sp.Path); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.sy.Sync(ctx, sp); err != nil {
+				t.Fatal(err)
+			}
+			src := mustSource(t, e, sp)
+			if src.Watermark != nil {
+				t.Fatalf("expected vanished watermark=nil, got %+v", src.Watermark)
+			}
+			sql := func(q string, args ...any) {
+				t.Helper()
+				if _, err := e.store.db.Exec(q, args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			j := &job{spec: sp}
+			switch tc.name {
+			case "vanished_sealed":
+				sql("UPDATE devsync_gens SET tail_size=0")
+			case "vanished_with_acked_tail":
+				// Already has tail_size > 0 and tail_acked = 1 from SealAfter=time.Hour.
+			case "vanished_never_captured":
+				sql("DELETE FROM devsync_gens")
+				sql("UPDATE devsync_sources SET generation=-1")
+			case "recreated_on_disk":
+				appendFile(t, sp.Path, []byte(`{"n":2}`+"\n"))
+			case "vanished_tail_unacked":
+				sql("UPDATE devsync_gens SET tail_acked=0")
+			case "vanished_pending_old_gen":
+				sql("INSERT INTO devsync_gens (source_id,generation,file_id,size,change_time,captured_at,entries,tail_offset,tail_size,tail_hash,acked,tail_acked,closed,lost,srv_tail_off,srv_tail_size) SELECT source_id,1,file_id,size,change_time,captured_at,entries,tail_offset,tail_size,tail_hash,acked,tail_acked,0,0,srv_tail_off,srv_tail_size FROM devsync_gens")
+				sql("UPDATE devsync_gens SET tail_acked=0 WHERE generation=0")
+				sql("UPDATE devsync_sources SET generation=1")
+			case "vanished_lost":
+				sql("UPDATE devsync_gens SET lost=1")
+			case "vanished_protected":
+				sql("UPDATE devsync_sources SET protected_origin='cowork'")
+			case "vanished_metadata_changed":
+				j.spec.Parser += "-v2"
+			}
+			tr := &authTransport{Transport: e.client}
+			e.sy.tr = tr
+			opens := 0
+			fsprobe.SetHook(func(op fsprobe.Op, _ string) {
+				if op == fsprobe.OpOpen {
+					opens++
+				}
+			})
+			defer fsprobe.SetHook(nil)
+			denied := errors.New("fresh authorization required")
+			auths := 0
+			sc := NewScheduler(e.sy, SchedulerConfig{})
+			outcome, err := sc.syncJobTurn(ctx, j, -1, false, func(context.Context, SourceSpec) (*CaptureAuthorization, error) {
+				auths++
+				return nil, denied
+			})
+			if tc.want {
+				if err != nil || outcome != syncDone || auths != 0 || opens != 0 || tr.has != 0 || tr.flush != 0 {
+					t.Fatalf("expected settled vanished turn: outcome=%v err=%v auths=%d opens=%d has=%d flush=%d", outcome, err, auths, opens, tr.has, tr.flush)
+				}
+			} else if !errors.Is(err, denied) || auths != 1 || tr.has != 0 || tr.flush != 0 {
+				t.Fatalf("expected fresh authorization: outcome=%v err=%v auths=%d", outcome, err, auths)
+			}
+		})
+	}
+}
+
+func TestSyncerProvisionalStopsAfterVanishAndLost(t *testing.T) {
+	now := time.Now()
+	e := newEnv(t, Config{Now: func() time.Time { return now }, SealAfter: time.Hour}, 1<<20)
+	ctx := context.Background()
+	sp := e.spec("provisional.jsonl", transcript.StorageJSONLAppend)
+	appendFile(t, sp.Path, []byte(`{"n":1}`+"\n"))
+	if err := e.sy.Sync(ctx, sp); err != nil {
+		t.Fatal(err)
+	}
+	if !e.sy.provisional(ctx, sp.Path) {
+		t.Fatal("expected live unsealed tail to be provisional")
+	}
+	// Delete the file and sync so vanishOwned clears watermark while tail_size remains > 0.
+	if err := os.Remove(sp.Path); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.sy.Sync(ctx, sp); err != nil {
+		t.Fatal(err)
+	}
+	if e.sy.provisional(ctx, sp.Path) {
+		t.Fatal("vanished source with acked tail must not stay provisional")
+	}
+	// Ensure sealLater arms no timer when tail=false.
+	sc := NewScheduler(e.sy, SchedulerConfig{})
+	sc.sealLater(&job{spec: sp}, e.sy.provisional(ctx, sp.Path))
+	sc.mu.Lock()
+	timers := len(sc.seal)
+	sc.mu.Unlock()
+	if timers != 0 {
+		t.Fatalf("expected 0 seal timers for vanished source, got %d", timers)
+	}
+	// Recreating the file makes it provisional again until lost.
+	appendFile(t, sp.Path, []byte(`{"n":2}`+"\n"))
+	if err := e.sy.Sync(ctx, sp); err != nil {
+		t.Fatal(err)
+	}
+	if !e.sy.provisional(ctx, sp.Path) {
+		t.Fatal("recreated unsealed tail should be provisional")
+	}
+	if _, err := e.store.db.Exec(`UPDATE devsync_gens SET lost=1`); err != nil {
+		t.Fatal(err)
+	}
+	if e.sy.provisional(ctx, sp.Path) {
+		t.Fatal("lost generation must not be provisional")
+	}
+}
