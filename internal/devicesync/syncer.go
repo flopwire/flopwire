@@ -995,8 +995,15 @@ func (s *Syncer) provisional(ctx context.Context, path string) bool {
 	if err != nil {
 		return true
 	}
+	if src.Watermark == nil {
+		// Vanished or never captured: no live file on disk to seal.
+		return false
+	}
 	g, err := s.store.gen(ctx, src.ID, src.Gen)
-	if err != nil || g != nil && g.Tail.Size > 0 {
+	if err != nil {
+		return true
+	}
+	if g != nil && !g.Lost && g.Tail.Size > 0 {
 		return true
 	}
 	// An unfinished JSONL record waits for a file change, not an idle timer.

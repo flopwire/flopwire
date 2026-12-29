@@ -518,6 +518,14 @@ func (s *Store) CapturedClaudeChildrenForParents(ctx context.Context, parents ma
 	if len(seen) == 0 {
 		return nil, nil
 	}
+	type rootRequests struct {
+		root     string
+		requests map[string][]string
+	}
+	roots := make([]rootRequests, 0, len(byRoot))
+	for root, requests := range byRoot {
+		roots = append(roots, rootRequests{root: root, requests: requests})
+	}
 	err := s.readSources(ctx, func(ctx context.Context, q dbtx) error {
 		read := func(query string, args ...any) error {
 			rows, err := q.QueryContext(ctx, query, args...)
@@ -530,17 +538,17 @@ func (s *Store) CapturedClaudeChildrenForParents(ctx context.Context, parents ma
 				if err := rows.Scan(&path, &key); err != nil {
 					return err
 				}
-				cleanPath := filepath.Clean(path)
-				for root, requests := range byRoot {
+				cleanPath := cleanPathFast(path)
+				for _, rr := range roots {
 					// Check the separator without allocating root+separator for every row and root.
-					if root != string(filepath.Separator) && (len(cleanPath) <= len(root) || !strings.HasPrefix(cleanPath, root) || cleanPath[len(root)] != byte(filepath.Separator)) {
+					if rr.root != string(filepath.Separator) && (len(cleanPath) <= len(rr.root) || !strings.HasPrefix(cleanPath, rr.root) || cleanPath[len(rr.root)] != byte(filepath.Separator)) {
 						continue
 					}
-					parent, child := capturedClaudeChildAtRoot(root, cleanPath, key)
+					parent, child := capturedClaudeChildAtRoot(rr.root, cleanPath, key)
 					if child == "" {
 						continue
 					}
-					for _, request := range requests[parent] {
+					for _, request := range rr.requests[parent] {
 						seen[request][child] = true
 					}
 				}
@@ -587,7 +595,7 @@ func (s *Store) CapturedClaudeChildrenForParents(ctx context.Context, parents ma
 const capturedClaudeChildrenDevsyncSQL = `SELECT CASE WHEN json_extract(src.spec,'$.StorageKind')=? THEN coalesce(json_extract(src.spec,'$.Parent'),'') ELSE src.path END,
  coalesce(json_extract(src.spec,'$.SessionKey'),'')
  FROM devsync_sources src
- WHERE (instr(src.path,'subagents')>0 OR instr(src.spec,'subagents')>0 OR instr(src.spec,'\u')>0 OR NOT json_valid(src.spec))
+ WHERE (instr(src.path,'subagents')>0 OR instr(src.spec,'subagents')>0 OR instr(replace(src.spec,'\u0000',''),'\u')>0 OR NOT json_valid(src.spec))
    AND json_extract(src.spec,'$.Agent')=?
    AND json_extract(src.spec,'$.StorageKind') IN (?,?)
    AND substr(json_extract(src.spec,'$.Parser'),1,7)='claude@' AND length(json_extract(src.spec,'$.Parser'))>7
@@ -604,9 +612,78 @@ func capturedClaudeChild(roots []string, parent, path, key string) string {
 	return ""
 }
 
+func cleanPathFast(p string) string {
+	if filepath.Separator == '/' && len(p) > 0 && p[0] == '/' &&
+		(len(p) == 1 || p[len(p)-1] != '/') &&
+		!strings.Contains(p, "//") &&
+		!strings.Contains(p, "/./") &&
+		!strings.Contains(p, "/../") &&
+		!strings.HasSuffix(p, "/.") &&
+		!strings.HasSuffix(p, "/..") {
+		return p
+	}
+	return filepath.Clean(p)
+}
+
+func lowerASCIIFast(s string) string {
+	for i := 0; i < len(s); i++ {
+		if b := s[i]; b >= 'A' && b <= 'Z' {
+			return strings.ToLower(s)
+		}
+	}
+	return s
+}
+
 func capturedClaudeChildAtRoot(root, path, key string) (string, string) {
 	if !filepath.IsAbs(root) || !filepath.IsAbs(path) {
 		return "", ""
+	}
+	if filepath.Separator == '/' {
+		root = cleanPathFast(root)
+		path = cleanPathFast(path)
+		var rel string
+		if root == "/" {
+			if len(path) <= 1 {
+				return "", ""
+			}
+			rel = path[1:]
+		} else {
+			if len(path) <= len(root) || !strings.HasPrefix(path, root) || path[len(root)] != '/' {
+				return "", ""
+			}
+			rel = path[len(root)+1:]
+		}
+		i1 := strings.IndexByte(rel, '/')
+		if i1 <= 0 || rel[:i1] == ".." {
+			return "", ""
+		}
+		rest1 := rel[i1+1:]
+		i2 := strings.IndexByte(rest1, '/')
+		if i2 <= 0 {
+			return "", ""
+		}
+		parentRaw := rest1[:i2]
+		rest2 := rest1[i2+1:]
+		i3 := strings.IndexByte(rest2, '/')
+		if i3 <= 0 || rest2[:i3] != "subagents" {
+			return "", ""
+		}
+		rest3 := rest2[i3+1:]
+		if len(rest3) == 0 {
+			return "", ""
+		}
+		name := rest3
+		if last := strings.LastIndexByte(rest3, '/'); last >= 0 {
+			name = rest3[last+1:]
+		}
+		if !strings.HasPrefix(name, "agent-") || !strings.HasSuffix(name, ".jsonl") {
+			return "", ""
+		}
+		child := name[:len(name)-len(".jsonl")]
+		if child == "agent-" || (key != "" && key != child) {
+			return "", ""
+		}
+		return lowerASCIIFast(parentRaw), child
 	}
 	rel, err := filepath.Rel(root, path)
 	if err != nil {
