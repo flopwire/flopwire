@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.7.1](https://github.com/flopwire/flopwire/compare/v0.7.0...v0.7.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* reload launchd agent via bootout/bootstrap on macOS upgrade ([#516](https://github.com/flopwire/flopwire/issues/516)) ([13d5147](https://github.com/flopwire/flopwire/commit/13d5147c654dd4e906a60ff883d8c03d777b9104))
+
+
+### Performance Improvements
+
+* stop vanished tail seal loop, settle vanished sources, optimize child scan ([#518](https://github.com/flopwire/flopwire/issues/518)) ([9d5d2d1](https://github.com/flopwire/flopwire/commit/9d5d2d136b4cb8bf24842c4a563f99ced216ff2b))
+
 ## [0.7.0](https://github.com/flopwire/flopwire/compare/v0.6.6...v0.7.0) (2026-12-28)
 
 
