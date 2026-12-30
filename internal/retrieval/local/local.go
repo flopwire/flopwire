@@ -349,7 +349,7 @@ func (b *Backend) Search(ctx context.Context, q format.SearchQuery, f format.Fil
 		page.Truncated = true
 		page.Reason = fmt.Sprintf("timed out after %s; narrow with more terms or --agent, --repo, --kind or --since", res.Elapsed.Round(100*time.Millisecond))
 	case res.RankCapped:
-		page.Notes = append(page.Notes, fmt.Sprintf("ranked newest %s of %d matches — add terms or filters", thousands(res.Cap), res.Total))
+		page.Notes = append(page.Notes, fmt.Sprintf("ranked newest %s of %d matches — add terms or filters", format.Thousands(res.Cap), res.Total))
 	}
 	hits := res.Hits
 	more := len(hits) > n
@@ -800,12 +800,4 @@ func provenance(r *localindex.Row, src localindex.RowSource) format.Provenance {
 		p.ByteOffset, p.ByteLen = &off, r.ByteLen
 	}
 	return p
-}
-
-// thousands renders 20000 as 20k.
-func thousands(n int) string {
-	if n >= 1000 && n%1000 == 0 {
-		return strconv.Itoa(n/1000) + "k"
-	}
-	return strconv.Itoa(n)
 }

@@ -384,6 +384,64 @@ func TestRankOrderMatchesOneStage(t *testing.T) {
 	}
 }
 
+// Above searchRankCap matches, relevance ranks exactly the newest ones and
+// says so; at the cap, and in an order of time, nothing is left out.
+func TestRankNewestMatches(t *testing.T) {
+	s := mixedCorpus(t)
+	ctx := context.Background()
+	// The oldest dated match ranks first by far.
+	if _, err := s.Pool.Exec(ctx, `UPDATE messages SET ts='2026-08-01 00:00Z',text=repeat('alpha ',50)||id::text
+		WHERE id=(SELECT m.id FROM messages m JOIN conversations c ON c.id=m.conversation_id
+			WHERE m.kind='user' AND m.ordinal%2=0 AND NOT m.superseded AND m.on_active_path IS NOT FALSE AND c.hidden_at IS NULL ORDER BY m.id LIMIT 1)`); err != nil {
+		t.Fatal(err)
+	}
+	var best string
+	if err := s.Pool.QueryRow(ctx, `SELECT id::text FROM messages WHERE ts='2026-08-01 00:00Z'`).Scan(&best); err != nil {
+		t.Fatal(err)
+	}
+	search := func(f format.Filters) *format.Page {
+		t.Helper()
+		page, err := s.Search(ctx, format.SearchQuery{Query: "alpha", Limit: 20}, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return page
+	}
+	var ids []string
+	q := &query{}
+	searchConditions(q, format.SearchMatch{Words: []string{"alpha"}})
+	if err := hitFilters(q, format.Filters{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Pool.QueryRow(ctx, `SELECT array_agg(m.id::text ORDER BY m.ts DESC NULLS LAST,m.id) FROM `+from+` WHERE `+q.sql(), q.args...).Scan(&ids); err != nil {
+		t.Fatal(err)
+	}
+	defer func(n int) { searchRankCap = n }(searchRankCap)
+
+	searchRankCap = len(ids)
+	if page := search(format.Filters{}); page.Hits[0].MessageID != best || len(page.Notes) != 0 {
+		t.Fatalf("at the cap: first hit %s, want %s; notes %q", page.Hits[0].MessageID, best, page.Notes)
+	}
+	searchRankCap = 30
+	page := search(format.Filters{})
+	if len(page.Notes) != 1 || !strings.HasPrefix(page.Notes[0], "ranked only the newest 30 matches") {
+		t.Fatalf("over the cap: notes %q", page.Notes)
+	}
+	if len(page.Hits) == 0 {
+		t.Fatal("over the cap: no hits")
+	}
+	for _, h := range page.Hits {
+		if !slices.Contains(ids[:30], h.MessageID) {
+			t.Fatalf("hit %s is not among the newest 30 matches", h.MessageID)
+		}
+	}
+	for _, sort := range []string{format.SortNewest, format.SortOldest} {
+		if page := search(format.Filters{Sort: sort}); len(page.Notes) != 0 || len(page.Hits) == 0 {
+			t.Fatalf("sort %s: %d hits, notes %q", sort, len(page.Hits), page.Notes)
+		}
+	}
+}
+
 // Grep, ordinary and resumable, runs the range read once it is chosen, and
 // finds every match.
 func TestGrepReadsRange(t *testing.T) {
