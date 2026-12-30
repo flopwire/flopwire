@@ -349,10 +349,11 @@ func excludeSessionTree(q *query, session string) string {
 // A visible Antigravity root can share its ID with a legacy root, but
 // cannot stand in for one. Antigravity edges belong to one device.
 //
-// The trees are arrays, so that the statement reads them once. As subqueries
-// of IN they also run once, but the planner charges their whole cost to every
-// message. Next to that sum all ways to read the messages look alike, and it
-// chose one that loads the word vector of every message in the time range.
+// The trees are arrays, so that the statement plans them as its own steps and
+// counts them once. A subquery of IN also runs once, but belongs to the lookup
+// of a message's conversation, and the planner charges its whole cost again for
+// each message. Next to that sum all ways to read the messages look alike, and
+// it chose one that loads the word vector of every message in the time range.
 func sessionTree(q *query, session string) string {
 	sid := q.arg(session)
 	return `(c.agent<>'antigravity' AND c.session_id=ANY(ARRAY(
