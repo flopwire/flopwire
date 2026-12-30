@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.5](https://github.com/flopwire/flopwire/compare/v0.8.4...v0.8.5) (2026-12-30)
+
+
+### Performance Improvements
+
+* **search:** look up each session's upload for a repo filter ([#537](https://github.com/flopwire/flopwire/issues/537)) ([5e816af](https://github.com/flopwire/flopwire/commit/5e816af9fe5ed5153c69c3c7a85a8527b01613a3))
+
 ## [0.8.4](https://github.com/flopwire/flopwire/compare/v0.8.3...v0.8.4) (2026-12-30)
 
 
