@@ -109,8 +109,9 @@ and approve pull requests" in Settings > Actions > General.
    without a login fails.
 
 The workflow's `verify` job checks out the tag, validates its semantic
-version and ancestry on `main`, runs Go tests, and builds a CLI that
-prints the tag as its version. The `publish` job then runs GoReleaser.
+version and ancestry on `main`, and builds a CLI that prints the tag as its
+version. It runs the Go tests only when the tagged commit lacks a successful
+`test` or `e2e-sync` check. The `publish` job then runs GoReleaser.
 The workflow runs on tag pushes from the App, PAT, or a human. The
 release-please workflow calls it directly for tags created with
 `GITHUB_TOKEN`. Manual dispatch accepts a tag for retries. GoReleaser

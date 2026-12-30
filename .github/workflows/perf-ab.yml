@@ -126,11 +126,11 @@ jobs:
             --a "$RUNNER_TEMP/flopwire-a" --a-commit "$BASE" \
             --b "$RUNNER_TEMP/flopwire-b" --b-commit "$(git rev-parse HEAD)" \
             --home "$RUNNER_TEMP/corpus" --scratch "$RUNNER_TEMP/ab" \
-            --out pair-out --pair "$PAIR"
+            --out "pairs/pair-$PAIR" --pair "$PAIR"
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ inputs.artifact }}-pair-${{ matrix.pair }}
-          path: pair-out/
+          path: pairs/
           retention-days: 14
           if-no-files-found: error
 
@@ -153,14 +153,16 @@ jobs:
         with:
           pattern: ${{ inputs.artifact }}-pair-*
           path: ${{ runner.temp }}/pairs
+          # Each artifact holds pair-N/. Without this, one artifact alone
+          # and several unpack to different places.
+          merge-multiple: true
       - name: Compare
         id: ab
         env:
           BASE_SOURCE: ${{ needs.plan.outputs.source }}
-          ARTIFACT: ${{ inputs.artifact }}
         run: |
           dirs=()
-          for n in $(seq 1 "$RUNS"); do dirs+=("$RUNNER_TEMP/pairs/$ARTIFACT-pair-$n"); done
+          for n in $(seq 1 "$RUNS"); do dirs+=("$RUNNER_TEMP/pairs/pair-$n"); done
           go run ./cmd/flopwire bench ab-merge --out perf-out --pairs "$RUNS" "${dirs[@]}"
           {
             cat perf-out/ab.md

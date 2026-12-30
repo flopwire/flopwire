@@ -623,6 +623,13 @@ func summarizeAB(all []abRun, threshold float64) *abSummary {
 func summarizePairs(all []abRun, threshold float64) *abSummary {
 	s := summarizeAB(all, threshold)
 	s.Paired = true
+	var cpus []string
+	for _, r := range all {
+		if !slices.Contains(cpus, r.Record.Machine.CPUModel) {
+			cpus = append(cpus, r.Record.Machine.CPUModel)
+		}
+	}
+	s.Machine.CPUModel = strings.Join(cpus, " / ")
 	byPair := func(side, name string) map[int]accMetric {
 		out := map[int]accMetric{}
 		for _, r := range all {

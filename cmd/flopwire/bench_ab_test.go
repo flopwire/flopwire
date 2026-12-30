@@ -301,6 +301,12 @@ func TestBenchABMergePairs(t *testing.T) {
 			t.Errorf("%s: markdown lacks %q:\n%s", c.name, c.flag, md)
 		}
 	}
+	// The summary names every machine's CPU once.
+	a := pass(60, 90, 120)
+	a[1].Machine.CPUModel = "other CPU"
+	if _, md, err := mergePairs(t, writePairs(t, a, pass(60, 90, 120))); err != nil || !strings.Contains(md, testMachine.CPUModel+" / other CPU,") {
+		t.Errorf("machines: %v\n%s", err, md)
+	}
 	// A check that fails in one pair of B regresses.
 	b := pass(60, 90, 120)
 	b[1] = abRecord(90, 50, "FAIL", 0)
