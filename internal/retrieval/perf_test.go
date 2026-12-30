@@ -935,3 +935,38 @@ func TestSessionTreeIsNoSubplan(t *testing.T) {
 		}
 	}
 }
+
+// A repo filter looks up the upload of each conversation it tests. A list of
+// all uploads of the repository would be charged to every message, as the tree
+// in TestSessionTreeIsNoSubplan.
+func TestRepoFilterLooksUpEachUpload(t *testing.T) {
+	s, _ := perfCorpus(t, 500, 2)
+	ctx := context.Background()
+	for _, sql := range []string{`UPDATE sources SET remote='example.test/team/repo',checkout='/src/repo'`, `VACUUM ANALYZE sources`} {
+		if _, err := s.Pool.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var device string
+	if err := s.Pool.QueryRow(ctx, `SELECT device_id::text FROM sources LIMIT 1`).Scan(&device); err != nil {
+		t.Fatal(err)
+	}
+	since := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	for name, f := range map[string]format.Filters{
+		"remote":   {RepoRemotes: []string{"example.test/team/repo"}, Since: since},
+		"checkout": {RepoCheckouts: []format.DeviceCheckout{{Device: device, Checkout: "/src/repo"}}, Since: since},
+	} {
+		q := &query{}
+		if err := searchFilters(q, f, nil); err != nil {
+			t.Fatal(err)
+		}
+		sql := `SELECT 1 FROM ` + q.source() + ` WHERE ` + q.sql()
+		plan, err := perfguard.Explain(s.Pool, sql, q.args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(plan, "hashed SubPlan") || !strings.Contains(plan, `"SubPlan"`) {
+			t.Errorf("%s: the uploads are not looked up one by one\nquery: %s\nplan:\n%s", name, sql, plan)
+		}
+	}
+}

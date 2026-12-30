@@ -208,7 +208,9 @@ func scanHit(row pgx.Row, extra ...any) (format.Hit, error) {
 // repoWhere adds f's repo condition: Repo as format.RepoMatch reads it
 // (a name is resolved first, resolveFilterRepo), a directory that is one
 // of RepoRoots or lies under one, or an upload placed in a checkout of
-// one of RepoRemotes or in one of RepoCheckouts.
+// one of RepoRemotes or in one of RepoCheckouts. The upload is looked up from
+// the conversation: the planner charges a list of a repository's uploads to
+// every message (see sessionTree).
 func repoWhere(q *query, f format.Filters) {
 	var ors []string
 	if prefix, like := format.RepoMatch(f.Repo); prefix != "" {
@@ -228,7 +230,7 @@ func repoWhere(q *query, f format.Filters) {
 		ors = append(ors, fmt.Sprintf("c.repo_root=ANY(%[1]s) OR c.cwd=ANY(%[1]s) OR c.cwd LIKE ANY(%[2]s) OR c.repo_root LIKE ANY(%[2]s)", a, l))
 	}
 	if len(f.RepoRemotes) > 0 {
-		ors = append(ors, "c.source_id IN (SELECT id FROM sources WHERE remote=ANY("+q.arg(f.RepoRemotes)+"))")
+		ors = append(ors, "EXISTS (SELECT 1 FROM sources p WHERE p.id=c.source_id AND p.remote=ANY("+q.arg(f.RepoRemotes)+"))")
 	}
 	if len(f.RepoCheckouts) > 0 {
 		devs := make([]string, len(f.RepoCheckouts))
@@ -236,7 +238,7 @@ func repoWhere(q *query, f format.Filters) {
 		for i, dc := range f.RepoCheckouts {
 			devs[i], dirs[i] = dc.Device, dc.Checkout
 		}
-		ors = append(ors, fmt.Sprintf("c.source_id IN (SELECT s.id FROM sources s JOIN unnest(%s::uuid[],%s::text[]) k(device,checkout) ON s.device_id=k.device AND s.checkout=k.checkout)", q.arg(devs), q.arg(dirs)))
+		ors = append(ors, fmt.Sprintf("EXISTS (SELECT 1 FROM sources p JOIN unnest(%s::uuid[],%s::text[]) k(device,checkout) ON p.device_id=k.device AND p.checkout=k.checkout WHERE p.id=c.source_id)", q.arg(devs), q.arg(dirs)))
 	}
 	if len(ors) > 0 {
 		q.where("(" + strings.Join(ors, " OR ") + ")")
