@@ -346,7 +346,7 @@ func TestGrepPlanningTimeoutFallsBackInSameSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	use, err := grepPlanChoice(ctx, tx, q, format.Filters{}, false, time.Now().Add(time.Second))
+	use, _, err := grepPlanChoice(ctx, tx, q, format.Filters{}, false, time.Now().Add(time.Second))
 	if err != nil || use != grepKeepsPlan {
 		t.Fatalf("planning timeout fallback: use=%v err=%v", use, err)
 	}
@@ -386,7 +386,7 @@ func TestGrepPlanningDoesNotMaskErrorsOrCallerDeadline(t *testing.T) {
 		} else {
 			q.where("grep_nonexistent_function()")
 		}
-		use, err := grepPlanChoice(queryCtx, tx, q, format.Filters{}, false, time.Now().Add(time.Second))
+		use, _, err := grepPlanChoice(queryCtx, tx, q, format.Filters{}, false, time.Now().Add(time.Second))
 		cancel()
 		tx.Rollback(ctx)
 		if err == nil || use != grepKeepsPlan {

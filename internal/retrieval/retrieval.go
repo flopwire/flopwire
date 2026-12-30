@@ -796,10 +796,12 @@ func boundedSettings(ctx context.Context, tx pgx.Tx, f format.Filters, conversat
 	if !searchBounded(f) && conversations == nil {
 		return nil
 	}
-	_, err := tx.Exec(ctx, `SELECT set_config('enable_seqscan','off',true),set_config('max_parallel_workers_per_gather','0',true),
-		set_config('work_mem',CASE WHEN pg_size_bytes(current_setting('work_mem'))<pg_size_bytes($1) THEN $1 ELSE current_setting('work_mem') END,true)`, boundedWorkMem)
+	_, err := tx.Exec(ctx, raiseWorkMem+`,set_config('enable_seqscan','off',true),set_config('max_parallel_workers_per_gather','0',true)`, boundedWorkMem)
 	return err
 }
+
+// raiseWorkMem sets the transaction's work_mem to $1, unless it is larger.
+const raiseWorkMem = `SELECT set_config('work_mem',CASE WHEN pg_size_bytes(current_setting('work_mem'))<pg_size_bytes($1) THEN $1 ELSE current_setting('work_mem') END,true)`
 
 // setTimeout sets the transaction's statement_timeout to d.
 func setTimeout(ctx context.Context, tx pgx.Tx, d time.Duration) error {

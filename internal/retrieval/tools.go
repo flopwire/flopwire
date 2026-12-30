@@ -144,8 +144,9 @@ func (s *Store) Grep(ctx context.Context, gq format.GrepQuery, f format.Filters)
 		}
 		// A successful conversation narrowing gives metadata selection an
 		// indexed entry point. Without it, even a metadata-only scan may
-		// visit the entire corpus before applying kind/time filters.
-		if !unindexed && len(narrowedConversations) > 0 && grepMetadataUseful(f) {
+		// visit the entire corpus before applying kind/time filters. A kind
+		// and time range has its own index.
+		if !unindexed && (len(narrowedConversations) > 0 && grepMetadataUseful(f) || grepRangeEligible(f)) {
 			startupStage = "planning text candidates"
 			left := time.Until(deadline)
 			if left <= 0 {
@@ -154,15 +155,42 @@ func (s *Store) Grep(ctx context.Context, gq format.GrepQuery, f format.Filters)
 			if err := setTimeout(ctx, tx, left); err != nil {
 				return err
 			}
-			choice, err := grepPlanChoice(ctx, tx, q, f, gq.Sort == format.SortOldest, deadline)
+			if err := grepSettings(ctx, tx, f); err != nil {
+				return err
+			}
+			choice, intersect, err := grepPlanChoice(ctx, tx, q, f, gq.Sort == format.SortOldest, deadline)
 			if err != nil {
 				return err
 			}
-			if choice == grepReadsRange {
-				candidateSQL = grepRangeCandidates(q, f, narrowedConversations, gq.Sort == format.SortOldest, maxCandidates)
-				candidateArgs = q.args
+			oldest := gq.Sort == format.SortOldest
+			// intersects reports whether it set the candidates.
+			intersects := func() (bool, error) {
+				startupStage = "planning text candidates"
+				re := plan.Re
+				if gq.Fixed {
+					re = nil
+				}
+				iq, err := grepIntersected(ctx, tx, q, re, oldest, deadline)
+				if err != nil || iq == nil {
+					return false, err
+				}
+				candidateSQL, candidateArgs = grepCandidates(iq, oldest), iq.args
+				return true, nil
 			}
-			if choice == grepProbesMetadata {
+			chosen := false
+			if intersect == grepIntersectsFirst {
+				if chosen, err = intersects(); err != nil {
+					return err
+				}
+			}
+			streams := false
+			switch {
+			case chosen:
+			case choice == grepReadsRange:
+				candidateSQL = grepRangeCandidates(q, f, narrowedConversations, oldest, maxCandidates)
+				candidateArgs = q.args
+				chosen = true
+			case choice == grepProbesMetadata && len(narrowedConversations) > 0:
 				startupStage = "resolving filtered messages"
 				left = time.Until(deadline)
 				if left <= 0 {
@@ -179,14 +207,22 @@ func (s *Store) Grep(ctx context.Context, gq format.GrepQuery, f format.Filters)
 					if len(ids) == 0 {
 						return nil
 					}
-					candidateSQL = grepFilteredCandidates(q, ids, gq.Sort == format.SortOldest)
+					candidateSQL = grepFilteredCandidates(q, ids, oldest)
 					candidateArgs = q.args
-				} else if grepMetadataStreamEligible(plan.Re) {
-					metadataStream = true
-					candidateSQL, candidateArgs, err = grepMetadataStreamQuery(f, narrowedConversations, gq.Sort == format.SortOldest, maxCandidates)
-					if err != nil {
-						return err
-					}
+					chosen = true
+				}
+				streams = !complete && grepMetadataStreamEligible(plan.Re)
+			}
+			if !chosen && intersect == grepIntersectsLast {
+				if chosen, err = intersects(); err != nil {
+					return err
+				}
+			}
+			if !chosen && streams {
+				metadataStream = true
+				candidateSQL, candidateArgs, err = grepMetadataStreamQuery(f, narrowedConversations, oldest, maxCandidates)
+				if err != nil {
+					return err
 				}
 			}
 		}

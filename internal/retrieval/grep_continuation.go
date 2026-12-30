@@ -326,23 +326,42 @@ func (s *Store) startGrepWalk(ctx context.Context, w *grepWalk) error {
 		order = " ORDER BY " + oldestFirst
 	}
 	candidateSQL, candidateArgs := `SELECT m.id FROM `+q.source()+` WHERE `+q.sql()+order, q.args
-	if !w.query.Fixed && len(narrowedConversations) > 0 && grepMetadataUseful(w.filters) && grepMetadataStreamEligible(w.re) {
+	streams := !w.query.Fixed && grepMetadataStreamEligible(w.re)
+	if cond != "" && (streams && len(narrowedConversations) > 0 && grepMetadataUseful(w.filters) || grepRangeEligible(w.filters)) {
+		if err := grepSettings(ctx, tx, w.filters); err != nil {
+			return err
+		}
 		deadline := time.Now().Add(min(budget(ctx), time.Until(w.expires)))
-		choice, planErr := grepPlanChoice(ctx, tx, q, w.filters, w.query.Sort == format.SortOldest, deadline)
+		oldest := w.query.Sort == format.SortOldest
+		choice, intersect, planErr := grepPlanChoice(ctx, tx, q, w.filters, oldest, deadline)
 		if planErr != nil {
 			return planErr
 		}
-		if choice == grepReadsRange {
-			candidateSQL = grepRangeCandidates(q, w.filters, narrowedConversations, w.query.Sort == format.SortOldest, 0)
-			candidateArgs = q.args
+		var iq *query
+		// This path does not use the ids that ordinary grep looks up first
+		// for few messages, so the order of the two does not matter here.
+		if intersect != grepIntersectsNever {
+			re := w.re
+			if w.query.Fixed {
+				re = nil
+			}
+			if iq, err = grepIntersected(ctx, tx, q, re, oldest, deadline); err != nil {
+				return err
+			}
 		}
-		if choice == grepProbesMetadata {
+		switch {
+		case iq != nil:
+			candidateSQL, candidateArgs = `SELECT m.id FROM `+iq.source()+` WHERE `+iq.sql()+order, iq.args
+		case choice == grepReadsRange:
+			candidateSQL = grepRangeCandidates(q, w.filters, narrowedConversations, oldest, 0)
+			candidateArgs = q.args
+		case choice == grepProbesMetadata && streams && len(narrowedConversations) > 0:
 			_, complete, metadataErr := grepMetadataCandidates(ctx, tx, w.filters, narrowedConversations)
 			if metadataErr != nil {
 				return metadataErr
 			}
 			if !complete {
-				candidateSQL, candidateArgs, err = grepMetadataStreamQuery(w.filters, narrowedConversations, w.query.Sort == format.SortOldest, 0)
+				candidateSQL, candidateArgs, err = grepMetadataStreamQuery(w.filters, narrowedConversations, oldest, 0)
 				if err != nil {
 					return err
 				}
