@@ -82,7 +82,9 @@ func cloudSess(id string, running bool) vendorcloud.Session {
 func newCloudBus(t *testing.T, a vendorcloud.Adapter) *Bus {
 	t.Helper()
 	cfg := testConfig(nil, nil)
-	cfg.Cloud, cfg.CloudEvery = []vendorcloud.Adapter{a}, 30*time.Millisecond
+	// A listing expires after three of these, so a pause that long on a busy
+	// machine would leave the bus without cloud sessions.
+	cfg.Cloud, cfg.CloudEvery = []vendorcloud.Adapter{a}, 500*time.Millisecond
 	p := &presenceSrc{}
 	p.set(sess("aaaa1111", "claude", "/src/api", true), sess("bbbb3333", "claude", "/src/web", false))
 	return openBus(t, filepath.Join(t.TempDir(), "bus.db"), cfg, p)
@@ -208,7 +210,10 @@ func TestCloudReadReceipts(t *testing.T) {
 	b := newCloudBus(t, fc)
 	run(t, b)
 	waitFor(t, "the cloud listing", func() bool { return len(b.CloudSessions()) == 1 })
-	out, _ := b.Send(ctx, busproto.SendRequest{FromSession: "aaaa1111", To: "session_01read", Body: "x"})
+	out, err := b.Send(ctx, busproto.SendRequest{FromSession: "aaaa1111", To: "session_01read", Body: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	waitFor(t, "read from the push", func() bool { return cloudSent(t, b, "aaaa1111", out.ID).State == busproto.StateRead })
 
 	rc := readerCloud{&fakeCloud{agent: "claude", seen: map[string]time.Time{}}}
@@ -216,7 +221,10 @@ func TestCloudReadReceipts(t *testing.T) {
 	b2 := newCloudBus(t, rc)
 	run(t, b2)
 	waitFor(t, "the cloud listing", func() bool { return len(b2.CloudSessions()) == 1 })
-	out2, _ := b2.Send(ctx, busproto.SendRequest{FromSession: "aaaa1111", To: "session_01rec", Body: "y"})
+	out2, err := b2.Send(ctx, busproto.SendRequest{FromSession: "aaaa1111", To: "session_01rec", Body: "y"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	waitFor(t, "delivered", func() bool { return cloudSent(t, b2, "aaaa1111", out2.ID).State == busproto.StateDelivered })
 	rc.mu.Lock()
 	rc.seen[out2.ID] = time.Now().UTC()
