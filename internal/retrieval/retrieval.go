@@ -348,9 +348,15 @@ func excludeSessionTree(q *query, session string) string {
 // traverse native session IDs, which can represent mirrored sessions.
 // A visible Antigravity root can share its ID with a legacy root, but
 // cannot stand in for one. Antigravity edges belong to one device.
+//
+// The trees are arrays, so that the statement plans them as its own steps and
+// counts them once. A subquery of IN also runs once, but belongs to the lookup
+// of a message's conversation, and the planner charges its whole cost again for
+// each message. Next to that sum all ways to read the messages look alike, and
+// it chose one that loads the word vector of every message in the time range.
 func sessionTree(q *query, session string) string {
 	sid := q.arg(session)
-	return `(c.agent<>'antigravity' AND c.session_id IN (
+	return `(c.agent<>'antigravity' AND c.session_id=ANY(ARRAY(
 		WITH RECURSIVE tree(sid) AS (
 			SELECT ` + sid + `::text WHERE NOT EXISTS (
 				SELECT 1 FROM conversations WHERE session_id=` + sid + ` AND agent='antigravity' AND hidden_at IS NULL
@@ -359,15 +365,15 @@ func sessionTree(q *query, session string) string {
 			)
 			UNION SELECT k.session_id FROM conversations k JOIN tree ON k.parent_native_session_id=tree.sid
 				WHERE k.agent<>'antigravity')
-		SELECT sid FROM tree)
-		OR c.agent='antigravity' AND c.id IN (
+		SELECT sid FROM tree))
+		OR c.agent='antigravity' AND c.id=ANY(ARRAY(
 		WITH RECURSIVE tree(id,device_id,session_id) AS (
 			SELECT id,device_id,session_id FROM conversations
 				WHERE agent='antigravity' AND hidden_at IS NULL AND session_id=` + sid + `
 			UNION SELECT k.id,k.device_id,k.session_id FROM conversations k JOIN tree t ON k.device_id=t.device_id
 				AND (k.parent_conversation_id=t.id OR (k.parent_conversation_id IS NULL AND k.parent_native_session_id=t.session_id))
 				WHERE k.agent='antigravity' AND k.hidden_at IS NULL)
-		SELECT id FROM tree))`
+		SELECT id FROM tree)))`
 }
 
 // searchedKinds is every kind the messages table admits except injected.
