@@ -493,6 +493,22 @@ func (s *Server) PolicyPlacements(ctx context.Context, device string, req *syncp
 	return &out, nil
 }
 
+// policyReconcileTreeSQL lists the conversations a session's policy decides:
+// those of the session and its linked sessions, those of the sources placed in
+// them, and all their descendants. The planner cannot tell how few rows a
+// recursive term returns, and would hash every conversation and source to join
+// them. OFFSET 0 keeps each lookup correlated, one index probe per row.
+const policyReconcileTreeSQL = `WITH RECURSIVE affected AS (
+ SELECT $3::text session_id UNION SELECT CASE WHEN link.session_id=p.session_id THEN link.policy_session_id ELSE link.session_id END FROM session_policy_links link JOIN affected p ON link.policy_session_id=p.session_id OR link.session_id=p.session_id WHERE link.device_id=$1 AND link.agent=$2),
+ tree AS (
+ (SELECT c.* FROM affected a CROSS JOIN LATERAL (SELECT id,session_id,parent_native_session_id FROM conversations WHERE device_id=$1 AND agent=$2 AND session_id=a.session_id OFFSET 0) c
+ UNION SELECT c.* FROM source_policy_placements b JOIN affected a ON a.session_id=b.session_id JOIN sources s ON s.device_id=b.device_id AND s.path=b.path AND s.file_id=b.file_id
+ CROSS JOIN LATERAL (SELECT id,session_id,parent_native_session_id FROM conversations WHERE source_id=s.id AND device_id=$1 AND agent=$2 OFFSET 0) c WHERE b.device_id=$1 AND b.agent=$2)
+ UNION SELECT c.id,c.session_id,c.parent_native_session_id FROM conversations c JOIN tree t ON c.parent_conversation_id=t.id OR c.parent_native_session_id=t.session_id WHERE c.device_id=$1 AND c.agent=$2)
+ SELECT c.id::text,c.session_id,COALESCE(c.parent_native_session_id,''),COALESCE(c.cwd,''),c.other_cwds,COALESCE(c.extra->'git'->>'repository_url',''),COALESCE(c.source_id::text,''),COALESCE(s.path,''),COALESCE(d.home,''),COALESCE(d.claude_projects,'') FROM tree t
+ CROSS JOIN LATERAL (SELECT * FROM conversations WHERE id=t.id OFFSET 0) c JOIN devices d ON d.id=c.device_id
+ LEFT JOIN LATERAL (SELECT path FROM sources WHERE id=c.source_id OFFSET 0) s ON true ORDER BY c.depth,c.session_id LIMIT 4097`
+
 // Reconcile under the exclusive device gate, which excludes same-device sinks
 // and manifest commits before they acquire any natural or row lock. User-wide
 // natural keys would unnecessarily conflict with another device's parent tree.
@@ -500,12 +516,7 @@ func (s *Server) PolicyPlacements(ctx context.Context, device string, req *syncp
 // its own device-scoped hide root so restoring readiness cannot restore a
 // child whose own historical scope or rules still forbid sharing.
 func reconcileSessionPolicy(ctx context.Context, tx pgx.Tx, r serverRules, user, device, agent, session string) error {
-	rows, err := tx.Query(ctx, `WITH RECURSIVE affected AS (
- SELECT $3::text session_id UNION SELECT CASE WHEN link.session_id=p.session_id THEN link.policy_session_id ELSE link.session_id END FROM session_policy_links link JOIN affected p ON link.policy_session_id=p.session_id OR link.session_id=p.session_id WHERE link.device_id=$1 AND link.agent=$2),
- tree AS (
- SELECT id,session_id,parent_native_session_id FROM conversations WHERE device_id=$1 AND agent=$2 AND (session_id IN(SELECT session_id FROM affected) OR source_id IN (SELECT s.id FROM sources s JOIN source_policy_placements b ON s.device_id=b.device_id AND s.path=b.path AND s.file_id=b.file_id WHERE b.device_id=$1 AND b.agent=$2 AND b.session_id IN(SELECT session_id FROM affected)))
- UNION SELECT c.id,c.session_id,c.parent_native_session_id FROM conversations c JOIN tree t ON c.parent_conversation_id=t.id OR c.parent_native_session_id=t.session_id WHERE c.device_id=$1 AND c.agent=$2)
- SELECT c.id::text,c.session_id,COALESCE(c.parent_native_session_id,''),COALESCE(c.cwd,''),c.other_cwds,COALESCE(c.extra->'git'->>'repository_url',''),COALESCE(c.source_id::text,''),COALESCE(s.path,''),COALESCE(d.home,''),COALESCE(d.claude_projects,'') FROM tree t JOIN conversations c ON c.id=t.id JOIN devices d ON d.id=c.device_id LEFT JOIN sources s ON s.id=c.source_id ORDER BY c.depth,c.session_id LIMIT 4097`, device, agent, session)
+	rows, err := tx.Query(ctx, policyReconcileTreeSQL, device, agent, session)
 	if err != nil {
 		return err
 	}
