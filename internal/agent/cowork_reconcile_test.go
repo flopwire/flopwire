@@ -114,6 +114,13 @@ func (c *coworkPolicyRecorder) PolicyPlacements(_ context.Context, req *syncprot
 	return ack, nil
 }
 
+// forgetCoworkReconciled makes the next reconciliation send every key.
+func (a *Agent) forgetCoworkReconciled() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.coworkReconciled = nil
+}
+
 func TestCoworkReconcileMetadataWithoutContent(t *testing.T) {
 	for _, mode := range []string{"allow", "local", "deny"} {
 		t.Run(mode, func(t *testing.T) {
@@ -128,6 +135,7 @@ func TestCoworkReconcileMetadataWithoutContent(t *testing.T) {
 			coworkMetadata(t, f, []string{host}, nil, nil)
 			f.once()
 			recorder.requests = nil
+			f.a.forgetCoworkReconciled()
 			if err := f.a.reconcileCoworkPolicy(context.Background()); err != nil {
 				t.Fatal(err)
 			}
@@ -279,4 +287,80 @@ func TestCoworkHistoricalFactPreventsLegacyWithholdAfterPlacementFailure(t *test
 	if calls != 0 {
 		t.Fatal("restart lost authoritative device-scoped routing")
 	}
+}
+
+// An acknowledged request is not sent again while nothing changed. A changed
+// request, changed rules, a failure and the repeat interval each send it.
+func TestCoworkReconcileSkipsAcknowledgedRequest(t *testing.T) {
+	f := newCoworkFixture(t)
+	recorder := &coworkPolicyRecorder{}
+	f.cfg.CoworkPolicy = recorder
+	f.restart()
+	host := filepath.Join(f.home, "selected")
+	coworkMetadata(t, f, []string{host}, nil, nil)
+	f.once()
+	pass := func(what string, want int, fails bool) {
+		t.Helper()
+		recorder.requests = nil
+		if err := f.a.reconcileCoworkPolicy(context.Background()); (err != nil) != fails {
+			t.Fatalf("%s: err=%v", what, err)
+		}
+		if len(recorder.requests) != want {
+			t.Fatalf("%s: %d requests, want %d", what, len(recorder.requests), want)
+		}
+	}
+	edit := func(change func(*coworkReconciled)) {
+		t.Helper()
+		f.a.mu.Lock()
+		defer f.a.mu.Unlock()
+		if len(f.a.coworkReconciled) != 1 {
+			t.Fatalf("remembered %d keys, want 1", len(f.a.coworkReconciled))
+		}
+		for key, last := range f.a.coworkReconciled {
+			change(&last)
+			f.a.coworkReconciled[key] = last
+		}
+	}
+	f.a.forgetCoworkReconciled()
+	pass("first", 1, false)
+	pass("unchanged", 0, false)
+	edit(func(l *coworkReconciled) { l.digest = "other" })
+	pass("changed request", 1, false)
+	edit(func(l *coworkReconciled) { l.policy = "other" })
+	pass("changed rules", 1, false)
+	edit(func(l *coworkReconciled) { l.at = l.at.Add(-coworkReconcileRepeat) })
+	pass("repeat interval", 1, false)
+	edit(func(l *coworkReconciled) { l.at = l.at.Add(coworkReconcileRepeat) })
+	pass("clock moved back", 1, false)
+	edit(func(l *coworkReconciled) { l.digest = "other" })
+	recorder.fail = true
+	pass("failure", 1, true)
+	pass("after a failure", 1, true)
+	recorder.fail = false
+	pass("recovered", 1, false)
+	pass("unchanged again", 0, false)
+
+	// The server keeps the last request, whoever sent it. After a capture
+	// sent a different one, reconciliation restores the current state, also
+	// when the capture's answer was lost.
+	f.a.forgetCoworkReconciled()
+	pass("current request", 1, false)
+	current := *recorder.requests[0]
+	other := current
+	other.ClientMode, other.CurrentMappingKnown = syncproto.ClientModeDeny, true
+	if _, err := f.a.acknowledgeCoworkPolicy(context.Background(), &other); err != nil {
+		t.Fatal(err)
+	}
+	pass("after a capture", 1, false)
+	recorder.fail = true
+	if _, err := f.a.acknowledgeCoworkPolicy(context.Background(), &current); err == nil {
+		t.Fatal("the lost answer was accepted")
+	}
+	recorder.fail = false
+	pass("after a lost answer", 1, false)
+
+	f.a.mu.Lock()
+	f.a.policyEnforcementErr = errors.New("purge failed")
+	f.a.mu.Unlock()
+	pass("while a local purge is unfinished", 1, false)
 }
