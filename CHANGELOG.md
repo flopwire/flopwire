@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.4](https://github.com/flopwire/flopwire/compare/v0.8.3...v0.8.4) (2026-12-30)
+
+
+### Performance Improvements
+
+* **search:** work out the session to leave out once ([#535](https://github.com/flopwire/flopwire/issues/535)) ([51a2e72](https://github.com/flopwire/flopwire/commit/51a2e7208ff444cc676aadbdc1ba34e843f58fdb))
+
 ## [0.8.3](https://github.com/flopwire/flopwire/compare/v0.8.2...v0.8.3) (2026-12-30)
 
 
