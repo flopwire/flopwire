@@ -2,6 +2,7 @@ package retrieval
 
 import (
 	"context"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -61,6 +62,9 @@ func TestGrepIntersectsUnknownPattern(t *testing.T) {
 	if err := s.Pool.QueryRow(ctx, `SELECT count(*) FROM messages WHERE kind='assistant' AND ts>=$1`, f.Since).Scan(&want); err != nil || want == 0 {
 		t.Fatalf("want=%d err=%v", want, err)
 	}
+	budget := grepPlanningBudget
+	grepPlanningBudget = 10 * time.Second // a busy machine must not skip the plan
+	defer func() { grepPlanningBudget = budget }()
 	checked := func(intersect bool) (rows float64) {
 		q := &query{}
 		q.where("m.text ILIKE " + q.arg("%zebra quartz%"))
@@ -73,9 +77,14 @@ func TestGrepIntersectsUnknownPattern(t *testing.T) {
 		}
 		defer tx.Rollback(ctx)
 		if intersect {
-			if choice, err := grepPlanChoice(ctx, tx, q, f, false, time.Now().Add(10*time.Second)); err != nil || choice != grepIntersects {
-				t.Fatalf("choice=%v err=%v", choice, err)
+			iq, err := grepIntersected(ctx, tx, q, regexp.MustCompile(`(?i)zebra quartz`), false, time.Now().Add(10*time.Second))
+			if err != nil || iq == nil {
+				t.Fatalf("not intersected: %v", err)
 			}
+			if iq.conds[0] != "m.text ~ $1" || q.conds[0] != "m.text ILIKE $1" || q.args[0] != "%zebra quartz%" {
+				t.Fatalf("conditions: %v from %v %v", iq.conds, q.conds, q.args)
+			}
+			q = iq
 		}
 		var plans []struct{ Plan heapPlan }
 		if err := tx.QueryRow(ctx, `EXPLAIN (ANALYZE,FORMAT JSON) `+grepCandidates(q, false), q.args...).Scan(&plans); err != nil {
@@ -89,6 +98,14 @@ func TestGrepIntersectsUnknownPattern(t *testing.T) {
 	if n := checked(true); n > 2*float64(want) {
 		t.Fatalf("%v messages checked for %d matches", n, want)
 	}
+
+	// The same holds for a range far from the newest message.
+	recent := f
+	f.Since, f.Until = time.Date(2026, 9, 1, 1, 0, 0, 0, time.UTC), time.Date(2026, 9, 1, 1, 20, 0, 0, time.UTC)
+	if n := checked(true); n == 0 || n > 1200 {
+		t.Fatalf("an old range: %v messages checked for about 500 matches", n)
+	}
+	f = recent
 
 	tr := &intersectionTrace{}
 	cfg := s.Pool.Config()
@@ -104,6 +121,13 @@ func TestGrepIntersectsUnknownPattern(t *testing.T) {
 	if err != nil || page.Truncated || page.Total != want || tr.count() != 1 {
 		t.Fatalf("total=%d want=%d truncated=%v intersected=%d err=%v", page.Total, want, page.Truncated, tr.count(), err)
 	}
+	// Few messages pass the filters: their ids are looked up instead.
+	small := f
+	small.Repo = "/src/repo1"
+	if page, err := traced.Grep(ctx, format.GrepQuery{Pattern: "zebra quartz", Limit: 500}, small); err != nil || page.Truncated || page.Total == 0 || page.Total >= want {
+		t.Fatalf("one repo: total=%d truncated=%v err=%v", page.Total, page.Truncated, err)
+	}
+	seen := tr.count()
 	f.Owner = "test-owner"
 	q := format.GrepQuery{Pattern: "zebra quartz", Limit: 500, Continue: true, Authority: "intersection-test"}
 	got := 0
@@ -118,8 +142,8 @@ func TestGrepIntersectsUnknownPattern(t *testing.T) {
 		}
 		q.Cursor = page.Scan.NextCursor
 	}
-	if got != want || tr.count() != 2 {
-		t.Fatalf("resumable: hits=%d want=%d intersected=%d", got, want, tr.count())
+	if got != want || tr.count() != seen+1 {
+		t.Fatalf("resumable: hits=%d want=%d intersected=%d", got, want, tr.count()-seen)
 	}
 }
 

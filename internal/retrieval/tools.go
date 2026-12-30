@@ -67,7 +67,7 @@ func (s *Store) Grep(ctx context.Context, gq format.GrepQuery, f format.Filters)
 	q := &query{}
 	var cond string
 	if !gq.Fixed {
-		cond = literalCond(q, plan.Re, grepRangeEligible(f))
+		cond = literalRegexpCond(q, plan.Re)
 		if cond == "" {
 			cond = requiredRegexpCond(q, plan.Re)
 		}
@@ -158,17 +158,16 @@ func (s *Store) Grep(ctx context.Context, gq format.GrepQuery, f format.Filters)
 			if err := grepSettings(ctx, tx, f); err != nil {
 				return err
 			}
-			choice, err := grepPlanChoice(ctx, tx, q, f, gq.Sort == format.SortOldest, deadline)
+			choice, intersect, err := grepPlanChoice(ctx, tx, q, f, gq.Sort == format.SortOldest, deadline)
 			if err != nil {
 				return err
 			}
-			switch choice {
-			case grepReadsRange:
+			if choice == grepReadsRange {
 				candidateSQL = grepRangeCandidates(q, f, narrowedConversations, gq.Sort == format.SortOldest, maxCandidates)
 				candidateArgs = q.args
-			case grepIntersects:
-				candidateSQL = grepCandidates(q, gq.Sort == format.SortOldest)
+				intersect = false
 			}
+			streams := false
 			if choice == grepProbesMetadata && len(narrowedConversations) > 0 {
 				startupStage = "resolving filtered messages"
 				left = time.Until(deadline)
@@ -188,12 +187,32 @@ func (s *Store) Grep(ctx context.Context, gq format.GrepQuery, f format.Filters)
 					}
 					candidateSQL = grepFilteredCandidates(q, ids, gq.Sort == format.SortOldest)
 					candidateArgs = q.args
-				} else if grepMetadataStreamEligible(plan.Re) {
-					metadataStream = true
-					candidateSQL, candidateArgs, err = grepMetadataStreamQuery(f, narrowedConversations, gq.Sort == format.SortOldest, maxCandidates)
-					if err != nil {
-						return err
-					}
+					intersect = false
+				} else {
+					streams = grepMetadataStreamEligible(plan.Re)
+				}
+			}
+			if intersect {
+				startupStage = "planning text candidates"
+				re := plan.Re
+				if gq.Fixed {
+					re = nil
+				}
+				iq, err := grepIntersected(ctx, tx, q, re, gq.Sort == format.SortOldest, deadline)
+				if err != nil {
+					return err
+				}
+				if iq != nil {
+					candidateSQL = grepCandidates(iq, gq.Sort == format.SortOldest)
+					candidateArgs = iq.args
+					streams = false
+				}
+			}
+			if streams {
+				metadataStream = true
+				candidateSQL, candidateArgs, err = grepMetadataStreamQuery(f, narrowedConversations, gq.Sort == format.SortOldest, maxCandidates)
+				if err != nil {
+					return err
 				}
 			}
 		}

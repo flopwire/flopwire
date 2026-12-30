@@ -272,7 +272,7 @@ func (s *Store) startGrepWalk(ctx context.Context, w *grepWalk) error {
 			cond = "m.text ILIKE " + q.arg("%"+likeEscape(w.query.Pattern)+"%")
 		}
 	} else {
-		cond = literalCond(q, w.re, grepRangeEligible(w.filters))
+		cond = literalRegexpCond(q, w.re)
 		if cond == "" {
 			cond = requiredRegexpCond(q, w.re)
 		}
@@ -332,27 +332,45 @@ func (s *Store) startGrepWalk(ctx context.Context, w *grepWalk) error {
 			return err
 		}
 		deadline := time.Now().Add(min(budget(ctx), time.Until(w.expires)))
-		choice, planErr := grepPlanChoice(ctx, tx, q, w.filters, w.query.Sort == format.SortOldest, deadline)
+		oldest := w.query.Sort == format.SortOldest
+		choice, intersect, planErr := grepPlanChoice(ctx, tx, q, w.filters, oldest, deadline)
 		if planErr != nil {
 			return planErr
 		}
-		switch choice {
-		case grepReadsRange:
-			candidateSQL = grepRangeCandidates(q, w.filters, narrowedConversations, w.query.Sort == format.SortOldest, 0)
+		if choice == grepReadsRange {
+			candidateSQL = grepRangeCandidates(q, w.filters, narrowedConversations, oldest, 0)
 			candidateArgs = q.args
-		case grepIntersects:
-			candidateSQL = `SELECT m.id FROM ` + q.source() + ` WHERE ` + q.sql() + order
+			intersect = false
 		}
-		if choice == grepProbesMetadata && streams && len(narrowedConversations) > 0 {
+		if choice == grepProbesMetadata && len(narrowedConversations) > 0 {
 			_, complete, metadataErr := grepMetadataCandidates(ctx, tx, w.filters, narrowedConversations)
 			if metadataErr != nil {
 				return metadataErr
 			}
-			if !complete {
-				candidateSQL, candidateArgs, err = grepMetadataStreamQuery(w.filters, narrowedConversations, w.query.Sort == format.SortOldest, 0)
-				if err != nil {
-					return err
-				}
+			if complete {
+				intersect, streams = false, false
+			}
+		} else {
+			streams = false
+		}
+		if intersect {
+			re := w.re
+			if w.query.Fixed {
+				re = nil
+			}
+			iq, planErr := grepIntersected(ctx, tx, q, re, oldest, deadline)
+			if planErr != nil {
+				return planErr
+			}
+			if iq != nil {
+				candidateSQL, candidateArgs = `SELECT m.id FROM `+iq.source()+` WHERE `+iq.sql()+order, iq.args
+				streams = false
+			}
+		}
+		if streams {
+			candidateSQL, candidateArgs, err = grepMetadataStreamQuery(w.filters, narrowedConversations, oldest, 0)
+			if err != nil {
+				return err
 			}
 		}
 	}

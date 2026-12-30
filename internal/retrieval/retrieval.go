@@ -424,13 +424,7 @@ func trigramCond(q *query, n *regexq.Query) string {
 // Go's ASCII fold orbits also include long-s and Kelvin: include those
 // explicitly rather than relying on PostgreSQL's locale to fold them.
 // Unsupported syntax or more than 32 alternatives keeps the trigram path.
-func literalRegexpCond(q *query, re *regexp.Regexp) string { return literalCond(q, re, false) }
-
-// literalCond is literalRegexpCond. With fewChecks, one folded literal
-// becomes a regexp too: PostgreSQL checks a body against it in half the time
-// of ILIKE, but its index lookup returns up to three times the messages. That
-// pays when a time range drops most of them unread.
-func literalCond(q *query, re *regexp.Regexp, fewChecks bool) string {
+func literalRegexpCond(q *query, re *regexp.Regexp) string {
 	// Enumeration copies partial strings. Keep that work bounded before
 	// parsing; longer expressions retain the existing trigram condition.
 	if len(re.String()) > maxRegexpLiteralSourceBytes {
@@ -459,7 +453,7 @@ func literalCond(q *query, re *regexp.Regexp, fewChecks bool) string {
 	// Folded literals can have many Unicode variants (long-s and Kelvin).
 	// One generated expression avoids rechecking the same large body for each
 	// ILIKE alternative. Preserve the existing enumeration/indexability bounds.
-	if len(literals) > 1 || fewChecks {
+	if len(literals) > 1 {
 		if pattern, ok := foldedLiteralPattern(ast); ok {
 			return "m.text ~ " + q.arg(pattern)
 		}

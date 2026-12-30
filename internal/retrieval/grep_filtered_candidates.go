@@ -80,7 +80,6 @@ const (
 	grepKeepsPlan      grepChoice = iota
 	grepProbesMetadata            // the metadata cohort's primary keys (grepFilteredCandidates)
 	grepReadsRange                // the kind and time range (grepRangeCandidates)
-	grepIntersects                // the original query, with grepIntersection added to it
 )
 
 // grepRangeCost compares the two sides of a plan that intersects the text
@@ -116,7 +115,7 @@ func grepRangeCost(p grepCandidatePlan) (rows, matches float64, dearer bool) {
 }
 
 // grepIntersection is a condition that every message with a time meets. The
-// planner cannot see that: it takes a time range with a bound it does not
+// planner cannot see that: it takes a time range whose bounds it does not
 // know for a narrow one, and intersects the text index with
 // messages_live_kind_ts_idx.
 //
@@ -124,7 +123,7 @@ func grepRangeCost(p grepCandidatePlan) (rows, matches float64, dearer bool) {
 // statistics do not hold it assumes one message in 10,000, and too few to
 // make an intersection worthwhile. The index returns far more, from all
 // history, and PostgreSQL checks each one's whole text before its time.
-const grepIntersection = "m.ts<=(SELECT 'infinity'::timestamptz)"
+const grepIntersection = "m.ts BETWEEN (SELECT '-infinity'::timestamptz) AND (SELECT 'infinity'::timestamptz)"
 
 // grepWorkMem holds an exact bitmap of a table of 8 GB. A bitmap over its
 // memory forgets which rows of a page matched, and each row of the page has
@@ -132,12 +131,13 @@ const grepIntersection = "m.ts<=(SELECT 'infinity'::timestamptz)"
 const grepWorkMem = "64MB"
 
 // grepSettings gives the candidates of a grep that messages_live_kind_ts_idx
-// can bound grepWorkMem, unless the server allows more.
+// can bound grepWorkMem, unless the server allows more. As in
+// boundedSettings, no parallel workers share it; a cursor never has any.
 func grepSettings(ctx context.Context, tx pgx.Tx, f format.Filters) error {
 	if !grepRangeEligible(f) {
 		return nil
 	}
-	_, err := tx.Exec(ctx, raiseWorkMem, grepWorkMem)
+	_, err := tx.Exec(ctx, raiseWorkMem+`,set_config('max_parallel_workers_per_gather','0',true)`, grepWorkMem)
 	return err
 }
 
@@ -211,31 +211,43 @@ func grepChoiceFor(p grepCandidatePlan, f format.Filters) grepChoice {
 // Planning itself can be expensive on a large trigram index. A savepoint
 // lets only our short statement timeout fall back without aborting the read
 // snapshot. Other errors and caller cancellation remain errors.
-const grepPlanningBudget = 100 * time.Millisecond
+var grepPlanningBudget = 100 * time.Millisecond // a test raises it
 
-// grepPlanChoice reads the plan of q's candidates. For grepIntersects it has
-// added grepIntersection to q.
-func grepPlanChoice(ctx context.Context, tx pgx.Tx, q *query, f format.Filters, oldest bool, deadline time.Time) (grepChoice, error) {
+// grepPlanChoice reads the plan of q's candidates. useful is
+// grepIntersectionUseful of it.
+func grepPlanChoice(ctx context.Context, tx pgx.Tx, q *query, f format.Filters, oldest bool, deadline time.Time) (choice grepChoice, useful bool, err error) {
 	plan, ok, err := grepPlan(ctx, tx, q, oldest, deadline)
 	if err != nil || !ok {
-		return grepKeepsPlan, err
+		return grepKeepsPlan, false, err
 	}
-	choice := chooseGrep(plan, f)
-	if choice == grepReadsRange || !grepIntersectionUseful(plan, f) {
-		return choice, nil
-	}
-	conds := q.conds
-	q.conds = append(slices.Clone(conds), grepIntersection)
-	plan, ok, err = grepPlan(ctx, tx, q, oldest, deadline)
-	if err == nil && ok {
-		// On a small table the planner may prefer to read the range, which
-		// it now takes for a narrow one, without the text index.
-		if rows, _, _ := grepRangeCost(plan); rows > 0 {
-			return grepIntersects, nil
+	return chooseGrep(plan, f), grepIntersectionUseful(plan, f), nil
+}
+
+// grepIntersected is q with grepIntersection, and nil when the planner does
+// not intersect the indexes for it. On a small table the planner may prefer
+// to read the range, which it now takes for a narrow one, without the text
+// index.
+//
+// One folded literal (re) becomes a regexp: PostgreSQL checks a body against
+// it in half the time of ILIKE. Its index lookup returns up to three times
+// the messages, but the range drops most of them unread.
+func grepIntersected(ctx context.Context, tx pgx.Tx, q *query, re *regexp.Regexp, oldest bool, deadline time.Time) (*query, error) {
+	iq := &query{conds: append(slices.Clone(q.conds), grepIntersection), args: slices.Clone(q.args), bounded: q.bounded}
+	if re != nil && iq.conds[0] == "m.text ILIKE $1" {
+		if ast, err := syntax.Parse(re.String(), syntax.Perl); err == nil {
+			if pattern, ok := foldedLiteralPattern(ast); ok {
+				iq.conds[0], iq.args[0] = "m.text ~ $1", pattern
+			}
 		}
 	}
-	q.conds = conds
-	return choice, err
+	plan, ok, err := grepPlan(ctx, tx, iq, oldest, deadline)
+	if err != nil || !ok {
+		return nil, err
+	}
+	if rows, _, _ := grepRangeCost(plan); rows == 0 {
+		return nil, nil
+	}
+	return iq, nil
 }
 
 // grepPlan is the plan of q's candidates; ok is false when planning took more
