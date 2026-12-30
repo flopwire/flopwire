@@ -23,6 +23,15 @@ the server explicitly. `--index PATH` selects a local index unless
 include `scope.kind` (`local` or `shared`) and the shared server URL.
 Server failures return an error and never switch to local search.
 
+## Default date window
+
+On the shared server, `grep` and `search` cover the last 14 days when the
+request sets none of `--since`, `--until`, `--session` or `--sort oldest`.
+The answer then carries a note that says so. Use `--since all` (MCP
+`since="all"`) for every date, or a longer range such as `--since 90d`. An
+empty answer with that note says nothing about older messages. Local search,
+`sessions`, `trace` and resumable grep have no default window.
+
 ## Resumable hosted grep (opt-in)
 
 Set `FLOPWIRE_GREP_CONTINUATIONS=true` on the server to enable this

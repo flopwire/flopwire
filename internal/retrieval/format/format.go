@@ -210,7 +210,13 @@ func ParseFilters(v url.Values) (Filters, error) {
 	}{{"since", &f.Since}, {"until", &f.Until}} {
 		if s := v.Get(p.key); s != "" {
 			if *p.dst, err = ParseTime(s, time.Now()); err != nil {
+				if p.key == "since" {
+					return f, fmt.Errorf("since: %w, or all", err)
+				}
 				return f, fmt.Errorf("%s: %w", p.key, err)
+			}
+			if p.key == "until" && p.dst.Equal(AllHistory) {
+				return f, fmt.Errorf("until: %q is for since; leave until out for no end", s)
 			}
 		}
 	}
@@ -296,10 +302,48 @@ func List(s string) []string {
 	return out
 }
 
+// AllHistory is the since value of a search that asks for every date. It
+// travels as an ordinary time, so a server without a default window accepts
+// it.
+var AllHistory = time.Unix(0, 0).UTC()
+
+// DefaultWindow is how far back the shared server's grep and search look when
+// the request names no dates and no session.
+const DefaultWindow = 14 * 24 * time.Hour
+
+// OpenSince turns AllHistory into no bound, which also admits messages and
+// sessions without a time.
+func (f *Filters) OpenSince() {
+	if f.Since.Equal(AllHistory) {
+		f.Since = time.Time{}
+	}
+}
+
+// ApplyDefaultWindow bounds f to DefaultWindow before now when the caller
+// chose no dates, and returns the note that says so ("" when f keeps the
+// caller's choice). A session is already a small scope, and oldest-first asks
+// for the start of history. The bound is a whole hour, so the pages of one
+// query nearly always read the same window.
+func ApplyDefaultWindow(f *Filters, now time.Time) string {
+	if f.Since.Equal(AllHistory) {
+		f.OpenSince()
+		return ""
+	}
+	if !f.Since.IsZero() || !f.Until.IsZero() || f.Session != "" || f.Sort == SortOldest {
+		return ""
+	}
+	f.Since = now.Add(-DefaultWindow).Truncate(time.Hour)
+	return fmt.Sprintf("searched the last %d days only, the default without since; for older messages use a longer range such as since=90d (--since 90d), or since=all for every date", int(DefaultWindow.Hours()/24))
+}
+
 // ParseTime accepts RFC 3339, a date, the UTC minute hits and headers
 // print ("2026-09-23 10:00Z", "2026-09-23T10:00Z"), or a duration before now (Go durations, plus Nd
 // for days and Nw for weeks).
+// "all" is AllHistory.
 func ParseTime(s string, now time.Time) (time.Time, error) {
+	if s == "all" {
+		return AllHistory, nil
+	}
 	if d, err := time.ParseDuration(s); err == nil {
 		return now.Add(-d), nil
 	}

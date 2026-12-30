@@ -221,7 +221,7 @@ func receiptChainHits(t *testing.T, d *chainDevice, deviceID string, want int) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		c := client.HTTP{Server: d.client.Server, Token: d.client.Token, Client: d.client.HTTP}
-		page, err := c.Grep(ctx, format.GrepQuery{Pattern: receiptChainText, Fixed: true}, format.Filters{Device: deviceID})
+		page, err := c.Grep(ctx, format.GrepQuery{Pattern: receiptChainText, Fixed: true}, format.Filters{Device: deviceID, Since: format.AllHistory})
 		if err != nil {
 			return err
 		}
