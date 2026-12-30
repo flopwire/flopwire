@@ -145,7 +145,7 @@ func grepRangeCandidates(q *query, f format.Filters, conversations []string, old
 		order += ` LIMIT ` + strconv.Itoa(limit)
 	}
 	return `SELECT m.id FROM (SELECT * FROM messages WHERE ` + strings.Join(in, " AND ") + ` OFFSET 0) m` +
-		strings.TrimPrefix(from, "messages m") + ` WHERE ` + q.sql() + order
+		strings.TrimPrefix(messagesFirst, "messages m") + ` WHERE ` + q.sql() + order
 }
 
 // chooseGrep is grepChoiceFor; a test forces a choice that the planner makes
@@ -219,7 +219,7 @@ func grepMetadataUseful(f format.Filters) bool {
 }
 
 func grepMetadataQuery(q *query) string {
-	return `SELECT m.id FROM ` + from + ` WHERE ` + q.sql() + ` LIMIT ` + strconv.Itoa(grepMetadataCap+1)
+	return `SELECT m.id FROM ` + q.source() + ` WHERE ` + q.sql() + ` LIMIT ` + strconv.Itoa(grepMetadataCap+1)
 }
 
 func grepMetadataCandidates(ctx context.Context, tx pgx.Tx, f format.Filters, conversations []string) ([]uuid.UUID, bool, error) {
@@ -227,7 +227,7 @@ func grepMetadataCandidates(ctx context.Context, tx pgx.Tx, f format.Filters, co
 	if err := hitFilters(q, f); err != nil {
 		return nil, false, err
 	}
-	q.where("m.conversation_id=ANY(" + q.arg(conversations) + "::uuid[])")
+	q.inConversations(conversations)
 	rows, err := tx.Query(ctx, grepMetadataQuery(q), q.args...)
 	if err != nil {
 		return nil, false, err
@@ -298,7 +298,7 @@ func grepMetadataStreamQuery(f format.Filters, conversations []string, oldest bo
 	if err := hitFilters(q, f); err != nil {
 		return "", nil, err
 	}
-	q.where("m.conversation_id=ANY(" + q.arg(conversations) + "::uuid[])")
+	q.inConversations(conversations)
 	order := " ORDER BY m.ts DESC NULLS LAST,m.id"
 	if oldest {
 		order = " ORDER BY " + oldestFirst
@@ -306,5 +306,5 @@ func grepMetadataStreamQuery(f format.Filters, conversations []string, oldest bo
 	if limit > 0 {
 		order += " LIMIT " + strconv.Itoa(limit)
 	}
-	return "SELECT m.id FROM " + from + " WHERE " + q.sql() + order, q.args, nil
+	return "SELECT m.id FROM " + q.source() + " WHERE " + q.sql() + order, q.args, nil
 }

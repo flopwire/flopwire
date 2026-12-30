@@ -171,7 +171,7 @@ func (tr *filteredGrepTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d
 	if strings.Contains(data.SQL, "LIMIT 20001") {
 		tr.metadata = true
 	}
-	if strings.Contains(data.SQL, "DECLARE grep_candidates") && strings.Contains(data.SQL, "JOIN LATERAL") {
+	if strings.Contains(data.SQL, "DECLARE grep_candidates") && strings.Contains(data.SQL, "eligible(id)") {
 		tr.filtered = true
 	}
 	return ctx

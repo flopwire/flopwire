@@ -36,6 +36,36 @@ type searchTerms struct {
 // stop early.
 func searchBounded(f format.Filters) bool { return !f.Since.IsZero() || f.Session != "" }
 
+// searchConversations resolves the conversations that f selects by anything
+// but time, as grep does, for a search with a start time: its queries read
+// messages first (query.source), and the ids let them read only those
+// conversations' messages. nil means that f selects none, or more than
+// grepConvCap; an empty list means that none pass.
+func (s *Store) searchConversations(ctx context.Context, deadline time.Time, f format.Filters) (ids []string, err error) {
+	selected := f
+	selected.Since = time.Time{}
+	if f.Since.IsZero() || !grepNarrows(selected) {
+		return nil, nil
+	}
+	err = s.read(ctx, time.Until(deadline), func(tx pgx.Tx) error {
+		var complete bool
+		ids, complete, err = grepConversations(ctx, tx, f)
+		if err == nil && complete && ids == nil {
+			ids = []string{}
+		}
+		return err
+	})
+	return ids, err
+}
+
+// searchFilters is hitFilters within conversations, unless that is nil.
+func searchFilters(q *query, f format.Filters, conversations []string) error {
+	if conversations != nil {
+		q.inConversations(conversations)
+	}
+	return hitFilters(q, f)
+}
+
 // searchTermKeys lists the terms of match, or nil when a pass cannot stand in
 // for its probes because it has too many terms.
 func searchTermKeys(match format.SearchMatch) []string {
@@ -58,7 +88,7 @@ func searchTermKeys(match format.SearchMatch) []string {
 
 // loadSearchTerms reads the messages in f's scope that hold any word of
 // match. It returns nil when the pass cannot answer the probes.
-func loadSearchTerms(ctx context.Context, tx pgx.Tx, match format.SearchMatch, f format.Filters) (*searchTerms, error) {
+func loadSearchTerms(ctx context.Context, tx pgx.Tx, match format.SearchMatch, f format.Filters, conversations []string) (*searchTerms, error) {
 	keys := searchTermKeys(match)
 	if keys == nil {
 		return nil, nil
@@ -79,7 +109,7 @@ func loadSearchTerms(ctx context.Context, tx pgx.Tx, match format.SearchMatch, f
 	}
 	q := &query{}
 	q.where("m.tsv @@ websearch_to_tsquery('simple'," + q.arg(format.SearchMatch{Words: match.Words, Any: true}.WebQuery()) + ")")
-	if err := hitFilters(q, f); err != nil {
+	if err := searchFilters(q, f, conversations); err != nil {
 		return nil, err
 	}
 	t := &searchTerms{bit: map[string]int{}, counts: map[uint64]int{}}
@@ -90,7 +120,7 @@ func loadSearchTerms(ctx context.Context, tx pgx.Tx, match format.SearchMatch, f
 	}
 	// Concatenation reads a stored vector once for all its terms; each @@ on
 	// the column itself would decompress it again.
-	rows, err := tx.Query(ctx, `SELECT `+strings.Join(mask, "+")+` AS mask,count(*)::int FROM (SELECT m.tsv||''::tsvector AS tsv FROM `+from+` WHERE `+q.sql()+
+	rows, err := tx.Query(ctx, `SELECT `+strings.Join(mask, "+")+` AS mask,count(*)::int FROM (SELECT m.tsv||''::tsvector AS tsv FROM `+q.source()+` WHERE `+q.sql()+
 		` LIMIT `+strconv.Itoa(searchTermRows+1)+`) matches GROUP BY 1`, q.args...)
 	if err != nil {
 		return nil, err
@@ -149,7 +179,7 @@ func (t *searchTerms) count(match format.SearchMatch, limit int) (n int, ok bool
 // planning at its first match. After that a bounded scope is read once. A
 // relaxed query that parses to the strict one, which matched nothing, does not
 // run again.
-func (s *Store) searchProbe(deadline time.Time, f format.Filters) func(context.Context, format.SearchMatch, int) (int, error) {
+func (s *Store) searchProbe(deadline time.Time, f format.Filters, conversations []string) func(context.Context, format.SearchMatch, int) (int, error) {
 	var terms *searchTerms
 	var strict string             // the strict query, once it matched nothing
 	var every *format.SearchMatch // the first relaxed probe: all terms
@@ -172,7 +202,7 @@ func (s *Store) searchProbe(deadline time.Time, f format.Filters) func(context.C
 				}
 			case !tried && searchBounded(f):
 				tried = true
-				if terms, err = loadSearchTerms(ctx, tx, *every, f); err != nil {
+				if terms, err = loadSearchTerms(ctx, tx, *every, f, conversations); err != nil {
 					return err
 				}
 			}
@@ -182,10 +212,10 @@ func (s *Store) searchProbe(deadline time.Time, f format.Filters) func(context.C
 			}
 			q := &query{}
 			searchConditions(q, m)
-			if err := hitFilters(q, f); err != nil {
+			if err := searchFilters(q, f, conversations); err != nil {
 				return err
 			}
-			err := tx.QueryRow(ctx, `SELECT count(*) FROM (SELECT m.id FROM `+from+` WHERE `+q.sql()+` LIMIT `+strconv.Itoa(limit)+`) matches`, q.args...).Scan(&n)
+			err := tx.QueryRow(ctx, `SELECT count(*) FROM (SELECT m.id FROM `+q.source()+` WHERE `+q.sql()+` LIMIT `+strconv.Itoa(limit)+`) matches`, q.args...).Scan(&n)
 			if err == nil && n == 0 && m.Raw != "" {
 				strict = m.WebQuery()
 			}

@@ -103,6 +103,8 @@ func spent(ctx context.Context, b time.Duration, err error) error {
 type query struct {
 	conds []string
 	args  []any
+	// bounded says that conds limit messages by start time or conversation.
+	bounded bool
 }
 
 func (q *query) arg(v any) string {
@@ -148,6 +150,35 @@ func lastActivity(c string) string {
 const from = `messages m JOIN ` + visible + ` c ON c.id=m.conversation_id JOIN devices d ON d.id=c.device_id
 	JOIN users u ON u.id=c.user_id LEFT JOIN sources s ON s.id=m.source_id
 	LEFT JOIN sources rs ON rs.id=c.source_id`
+
+// messagesFirst is from, with each message's conversation, device and user
+// looked up from the message. OFFSET 0 keeps the lookups from flattening, so
+// no plan can read messages once per conversation. Postgres would choose that
+// with messages_live_kind_ts_idx when it expects one row: a start time newer
+// than the table's statistics looks empty to it, and the whole range, text
+// checks included, was read again for every conversation.
+const messagesFirst = `messages m
+	JOIN LATERAL (SELECT * FROM conversations WHERE id=m.conversation_id AND hidden_at IS NULL OFFSET 0) c ON true
+	JOIN LATERAL (SELECT * FROM devices WHERE id=c.device_id OFFSET 0) d ON true
+	JOIN LATERAL (SELECT * FROM users WHERE id=c.user_id OFFSET 0) u ON true LEFT JOIN sources s ON s.id=m.source_id
+	LEFT JOIN sources rs ON rs.id=c.source_id`
+
+// source is what q selects candidate messages from. A start time or a list of
+// conversations bounds the messages themselves, so they are read first.
+// Without either, a filter on conversations may be the only bound, and the
+// planner stays free to start from them.
+func (q *query) source() string {
+	if q.bounded {
+		return messagesFirst
+	}
+	return from
+}
+
+// inConversations keeps q to the messages of the conversations ids.
+func (q *query) inConversations(ids []string) {
+	q.where("m.conversation_id=ANY(" + q.arg(ids) + "::uuid[])")
+	q.bounded = true
+}
 
 // hitCols are scanned by scanHit, in order.
 const hitCols = `m.id::text,c.id::text,c.agent,c.session_id,COALESCE(c.title,''),COALESCE(c.repo_root,c.cwd,''),d.name,u.email,c.branches,
@@ -353,6 +384,7 @@ func hitFilters(q *query, f format.Filters) error {
 			q.where("m." + searchedKinds)
 		}
 	}
+	q.bounded = q.bounded || !f.Since.IsZero()
 	if len(f.Kinds) == 1 && f.Kinds[0] == "tool_call" {
 		// A constant lets generic prepared plans prove the partial trigram
 		// index predicate. Keep the shared filters (including kind) intact.

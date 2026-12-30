@@ -312,7 +312,7 @@ func (s *Store) startGrepWalk(ctx context.Context, w *grepWalk) error {
 		}
 		if complete {
 			narrowedConversations = ids
-			q.where("m.conversation_id=ANY(" + q.arg(ids) + "::uuid[])")
+			q.inConversations(ids)
 		} else if cond == "" {
 			return fmt.Errorf("%w: the selected session tree exceeds %d conversations; narrow the session or use an indexable pattern", ErrBadRequest, grepConvCap)
 		}
@@ -325,7 +325,7 @@ func (s *Store) startGrepWalk(ctx context.Context, w *grepWalk) error {
 	if w.query.Sort == format.SortOldest {
 		order = " ORDER BY " + oldestFirst
 	}
-	candidateSQL, candidateArgs := `SELECT m.id FROM `+from+` WHERE `+q.sql()+order, q.args
+	candidateSQL, candidateArgs := `SELECT m.id FROM `+q.source()+` WHERE `+q.sql()+order, q.args
 	if !w.query.Fixed && len(narrowedConversations) > 0 && grepMetadataUseful(w.filters) && grepMetadataStreamEligible(w.re) {
 		deadline := time.Now().Add(min(budget(ctx), time.Until(w.expires)))
 		choice, planErr := grepPlanChoice(ctx, tx, q, w.filters, w.query.Sort == format.SortOldest, deadline)

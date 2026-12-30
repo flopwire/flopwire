@@ -2,6 +2,7 @@ package retrieval
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"regexp"
@@ -110,7 +111,7 @@ func TestSearchTermsMatchProbes(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer tx.Rollback(ctx)
-				terms, err := loadSearchTerms(ctx, tx, full, f)
+				terms, err := loadSearchTerms(ctx, tx, full, f, nil)
 				if err != nil || terms == nil {
 					t.Fatalf("terms=%v err=%v", terms, err)
 				}
@@ -176,7 +177,7 @@ func TestSearchTermsOverBound(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer tx.Rollback(ctx)
-		terms, err := loadSearchTerms(ctx, tx, format.SearchMatch{Words: []string{"step", "vanished"}}, f)
+		terms, err := loadSearchTerms(ctx, tx, format.SearchMatch{Words: []string{"step", "vanished"}}, f, nil)
 		if err != nil || terms == nil {
 			t.Fatalf("terms=%v err=%v", terms, err)
 		}
@@ -513,3 +514,121 @@ func TestOldestFirstDoesNotWalkIndex(t *testing.T) {
 		t.Fatalf("grep walks the index:\n%s", p)
 	}
 }
+
+// Without statistics, as in a table that was just filled, a kind and time range
+// and a filter on conversations each look like one row to the planner. No query
+// may then read the range once per conversation.
+func TestMissingStatisticsReadRangeOnce(t *testing.T) {
+	s, _ := perfCorpus(t, 60, 60)
+	ctx := context.Background()
+	for _, sql := range []string{
+		`ALTER TABLE messages SET (autovacuum_enabled=false)`,
+		`ALTER TABLE conversations SET (autovacuum_enabled=false)`,
+		`UPDATE messages SET ts=ts+interval '90 days' WHERE conversation_id IN (SELECT md5('c'||i)::uuid FROM generate_series(21,60) i)`,
+		`UPDATE conversations SET agent='codex' WHERE id IN (SELECT md5('c'||i)::uuid FROM generate_series(41,60) i)`,
+		`UPDATE conversation_activity a SET last_activity_at=x.newest
+			FROM (SELECT conversation_id,max(ts) newest FROM messages GROUP BY 1) x WHERE x.conversation_id=a.conversation_id`,
+		`DELETE FROM pg_statistic WHERE starelid IN ('messages'::regclass,'conversations'::regclass)`,
+		`UPDATE pg_class SET reltuples=-1,relpages=0 WHERE oid IN ('messages'::regclass,'conversations'::regclass)`,
+	} {
+		if _, err := s.Pool.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tr := &messagesTrace{}
+	cfg := s.Pool.Config()
+	cfg.ConnConfig.Tracer = tr
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	traced := &Store{Pool: pool, GrepContinuations: NewGrepContinuations(pool)}
+	defer traced.GrepContinuations.Close()
+	f := format.Filters{Agent: "codex", Kinds: []string{"tool_result"}, Since: time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC), Owner: "test-owner"}
+	const want = 20 * 15 // the codex conversations' tool results
+	for name, run := range map[string]func() (int, error){
+		"grep": func() (int, error) {
+			page, err := traced.Grep(ctx, format.GrepQuery{Pattern: "of session", Fixed: true, Limit: 500}, f)
+			return page.Total, err
+		},
+		"resumable grep": func() (int, error) {
+			page := walkPage(t, traced, format.GrepQuery{Pattern: "step|other", Limit: 500, Continue: true, Authority: "stale-test"}, f)
+			return want / 20 * len(page.Hits), nil // a page holds 20
+		},
+		"search": func() (int, error) {
+			page, err := traced.Search(ctx, format.SearchQuery{Query: "session", Limit: 100}, f)
+			return 3 * len(page.Hits), err
+		},
+		"relaxed search": func() (int, error) {
+			page, err := traced.Search(ctx, format.SearchQuery{Query: "session absent step missing", Limit: 100}, f)
+			return 3 * len(page.Hits), err
+		},
+	} {
+		tr.statements = nil
+		if got, err := run(); err != nil || got != want {
+			t.Errorf("%s: %d hits, want %d (err %v)", name, got, want, err)
+		}
+		read := 0
+		for _, st := range tr.statements {
+			var raw []byte
+			if err := s.Pool.QueryRow(ctx, `EXPLAIN (ANALYZE, FORMAT JSON) `+st.sql, st.args...).Scan(&raw); err != nil {
+				t.Fatalf("%s: %v\n%s", name, err, st.sql)
+			}
+			var plans []struct{ Plan loopPlan }
+			if err := json.Unmarshal(raw, &plans); err != nil {
+				t.Fatal(err)
+			}
+			if n := plans[0].Plan.rangeLoops(); n > 1 {
+				t.Errorf("%s read the range %v times:\n%s", name, n, st.sql)
+			} else if n == 1 {
+				read++
+			}
+		}
+		if read == 0 {
+			t.Errorf("%s: none of %d statements read the range", name, len(tr.statements))
+		}
+	}
+}
+
+type loopPlan struct {
+	Index string  `json:"Index Name"`
+	Loops float64 `json:"Actual Loops"`
+	Plans []loopPlan
+}
+
+func (p loopPlan) rangeLoops() float64 {
+	n := 0.0
+	if p.Index == "messages_live_kind_ts_idx" {
+		n = p.Loops
+	}
+	for _, child := range p.Plans {
+		n = max(n, child.rangeLoops())
+	}
+	return n
+}
+
+// messagesTrace keeps the statements that select messages by start time.
+type messagesTrace struct {
+	mu         sync.Mutex
+	statements []tracedStatement
+}
+
+type tracedStatement struct {
+	sql  string
+	args []any
+}
+
+func (tr *messagesTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	sql := data.SQL
+	if _, query, ok := strings.Cut(sql, " CURSOR FOR "); ok {
+		sql = query
+	}
+	if strings.HasPrefix(sql, "SELECT") && strings.Contains(sql, "m.ts>=") {
+		tr.statements = append(tr.statements, tracedStatement{sql, data.Args})
+	}
+	return ctx
+}
+func (*messagesTrace) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}

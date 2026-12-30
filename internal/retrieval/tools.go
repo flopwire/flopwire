@@ -130,7 +130,7 @@ func (s *Store) Grep(ctx context.Context, gq format.GrepQuery, f format.Filters)
 			}
 			if ok {
 				narrowedConversations = ids
-				q.where("m.conversation_id=ANY(" + q.arg(ids) + "::uuid[])")
+				q.inConversations(ids)
 			}
 			broad = !ok
 			if unindexed && !ok {
@@ -423,7 +423,7 @@ func grepCandidatesLimit(q *query, oldest bool, limit int) string {
 	if oldest {
 		order = ` ORDER BY ` + oldestFirst + ` LIMIT `
 	}
-	return `SELECT m.id FROM ` + from + ` WHERE ` + q.sql() + order + strconv.Itoa(limit)
+	return `SELECT m.id FROM ` + q.source() + ` WHERE ` + q.sql() + order + strconv.Itoa(limit)
 }
 
 // Only one cursor page is hydrated. WITH ORDINALITY retains its exact order,
@@ -539,11 +539,15 @@ func (s *Store) Search(ctx context.Context, sq format.SearchQuery, f format.Filt
 	f.Sort = sort
 	searchCtx, cancel := context.WithTimeout(ctx, b)
 	defer cancel()
-	match, err := format.PlanSearch(searchCtx, sq.Query, sq.Matching, s.searchProbe(searchDeadline(searchCtx), f))
+	var match format.SearchMatch
 	var hits []format.Hit
 	var more bool
+	conversations, err := s.searchConversations(searchCtx, searchDeadline(searchCtx), f)
 	if err == nil {
-		hits, more, err = s.rank(searchCtx, time.Until(searchDeadline(searchCtx)), match, sq.Offset, n, f)
+		match, err = format.PlanSearch(searchCtx, sq.Query, sq.Matching, s.searchProbe(searchDeadline(searchCtx), f, conversations))
+	}
+	if err == nil {
+		hits, more, err = s.rank(searchCtx, time.Until(searchDeadline(searchCtx)), match, sq.Offset, n, f, conversations)
 	}
 	if err == nil && match.Note != "" {
 		page.Notes = append(page.Notes, match.Note)
@@ -619,10 +623,10 @@ const conversationBoost = 1.5
 
 // rank returns hits offset..offset+n of a websearch query, identical texts
 // collapsed (copies counted among the rows read), and whether more follow.
-func (s *Store) rank(ctx context.Context, b time.Duration, match format.SearchMatch, offset, n int, f format.Filters) ([]format.Hit, bool, error) {
+func (s *Store) rank(ctx context.Context, b time.Duration, match format.SearchMatch, offset, n int, f format.Filters, conversations []string) ([]format.Hit, bool, error) {
 	q := &query{}
 	tsq := searchConditions(q, match)
-	if err := hitFilters(q, f); err != nil {
+	if err := searchFilters(q, f, conversations); err != nil {
 		return nil, false, err
 	}
 	terms := queryTerms(match.WebQuery())
@@ -645,7 +649,7 @@ func (s *Store) rank(ctx context.Context, b time.Duration, match format.SearchMa
 		rows, err := tx.Query(ctx, `SELECT `+hitCols+`,ranked.score,m.content_sha,left(m.text,65536)
 			FROM `+from+` JOIN (SELECT m.id,ts_rank_cd(m.tsv,websearch_to_tsquery('simple',`+tsq+`))
 			* CASE WHEN m.kind IN ('user','assistant','agent_message') THEN `+strconv.FormatFloat(conversationBoost, 'f', -1, 64)+` ELSE 1 END AS score
-			FROM `+from+` WHERE `+q.sql()+order+strconv.Itoa(window+1)+`) ranked ON ranked.id=m.id`+order+strconv.Itoa(window+1), q.args...)
+			FROM `+q.source()+` WHERE `+q.sql()+order+strconv.Itoa(window+1)+`) ranked ON ranked.id=m.id`+order+strconv.Itoa(window+1), q.args...)
 		if err != nil {
 			return err
 		}
