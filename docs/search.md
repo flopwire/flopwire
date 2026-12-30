@@ -231,10 +231,11 @@ full session id, then:
   `agent_message`) rank above tool calls and output that match as well.
   `--sort newest` or `oldest` orders by time instead. Hits use grep's
   session headers.
-- When more than 5,000 messages match on the server (20,000 locally),
-  ranking covers the newest ones up to that number and a note says so. An older message that would rank higher is left out. Add
-  terms or filters to reach it. `--sort newest` and `oldest` have no such
-  limit.
+- Ranking covers the newest 5,000 matches on the server and the newest
+  20,000 in the local index. When more messages match, a note says so, and
+  an older or undated message that would rank higher is left out. Add terms
+  or filters to reach it. `--sort newest` and `oldest` have no such limit on
+  the server.
 - A quoted phrase must appear as written.
 - `--matching auto` is the default. When no message holds every term, it
   removes common filler words and relaxes terms gradually. Quoted phrases
@@ -245,10 +246,6 @@ full session id, then:
 - `--matching all` requires all terms. `--matching any` allows matches on
   any unquoted term. Quoted phrases stay required. Explicit server `OR` and
   negative query syntax keep their meaning.
-- In the local index, a very common word matches too many messages to rank
-  them all. Search then ranks the newest 20,000 matches and says so:
-  `ranked newest 20k of N matches — add terms or filters`. The team server
-  ranks every match.
 
 ## sessions
 

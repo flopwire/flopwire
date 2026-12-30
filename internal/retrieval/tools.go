@@ -589,7 +589,7 @@ func (s *Store) Search(ctx context.Context, sq format.SearchQuery, f format.Filt
 		page.Notes = append(page.Notes, match.Note)
 	}
 	if err == nil && capped {
-		page.Notes = append(page.Notes, fmt.Sprintf("ranked only the newest %s matches; older ones are left out — add terms or filters", format.Thousands(searchRankCap)))
+		page.Notes = append(page.Notes, fmt.Sprintf("ranked only the newest %s matches; older and undated ones are left out — add terms or filters", format.Thousands(searchRankCap)))
 	}
 	if timedOut(err) {
 		page.Truncated = true
@@ -689,9 +689,11 @@ func (s *Store) rank(ctx context.Context, b time.Duration, match format.SearchMa
 	window := min((offset+n)*3+16, 3000)
 	var out []format.Hit
 	more, capped := false, false
-	// Order the matches by time, which reads no word vector, and rank only
-	// those kept: the newest searchRankCap, or the page itself when time is
-	// the order asked for. One more tells whether any were left out.
+	// Order the matches by time and rank only those kept: the newest
+	// searchRankCap, or the page itself when time is the order asked for. One
+	// more tells whether any were left out. The index alone finds the matches
+	// of words; a phrase, or a word such as claude-code that parses to one,
+	// loads the vector of every candidate to check positions.
 	newest := ` ORDER BY m.ts DESC NULLS LAST, m.id LIMIT `
 	kept, keep := newest, searchRankCap
 	order := ` ORDER BY score DESC, m.ts DESC NULLS LAST, m.id LIMIT `
