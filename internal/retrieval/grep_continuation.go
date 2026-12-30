@@ -272,7 +272,7 @@ func (s *Store) startGrepWalk(ctx context.Context, w *grepWalk) error {
 			cond = "m.text ILIKE " + q.arg("%"+likeEscape(w.query.Pattern)+"%")
 		}
 	} else {
-		cond = literalRegexpCond(q, w.re)
+		cond = literalCond(q, w.re, grepRangeEligible(w.filters))
 		if cond == "" {
 			cond = requiredRegexpCond(q, w.re)
 		}
@@ -326,17 +326,24 @@ func (s *Store) startGrepWalk(ctx context.Context, w *grepWalk) error {
 		order = " ORDER BY " + oldestFirst
 	}
 	candidateSQL, candidateArgs := `SELECT m.id FROM `+q.source()+` WHERE `+q.sql()+order, q.args
-	if !w.query.Fixed && len(narrowedConversations) > 0 && grepMetadataUseful(w.filters) && grepMetadataStreamEligible(w.re) {
+	streams := !w.query.Fixed && grepMetadataStreamEligible(w.re)
+	if cond != "" && (streams && len(narrowedConversations) > 0 && grepMetadataUseful(w.filters) || grepRangeEligible(w.filters)) {
+		if err := grepSettings(ctx, tx, w.filters); err != nil {
+			return err
+		}
 		deadline := time.Now().Add(min(budget(ctx), time.Until(w.expires)))
 		choice, planErr := grepPlanChoice(ctx, tx, q, w.filters, w.query.Sort == format.SortOldest, deadline)
 		if planErr != nil {
 			return planErr
 		}
-		if choice == grepReadsRange {
+		switch choice {
+		case grepReadsRange:
 			candidateSQL = grepRangeCandidates(q, w.filters, narrowedConversations, w.query.Sort == format.SortOldest, 0)
 			candidateArgs = q.args
+		case grepIntersects:
+			candidateSQL = `SELECT m.id FROM ` + q.source() + ` WHERE ` + q.sql() + order
 		}
-		if choice == grepProbesMetadata {
+		if choice == grepProbesMetadata && streams && len(narrowedConversations) > 0 {
 			_, complete, metadataErr := grepMetadataCandidates(ctx, tx, w.filters, narrowedConversations)
 			if metadataErr != nil {
 				return metadataErr

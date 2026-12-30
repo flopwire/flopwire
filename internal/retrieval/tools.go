@@ -67,7 +67,7 @@ func (s *Store) Grep(ctx context.Context, gq format.GrepQuery, f format.Filters)
 	q := &query{}
 	var cond string
 	if !gq.Fixed {
-		cond = literalRegexpCond(q, plan.Re)
+		cond = literalCond(q, plan.Re, grepRangeEligible(f))
 		if cond == "" {
 			cond = requiredRegexpCond(q, plan.Re)
 		}
@@ -144,8 +144,9 @@ func (s *Store) Grep(ctx context.Context, gq format.GrepQuery, f format.Filters)
 		}
 		// A successful conversation narrowing gives metadata selection an
 		// indexed entry point. Without it, even a metadata-only scan may
-		// visit the entire corpus before applying kind/time filters.
-		if !unindexed && len(narrowedConversations) > 0 && grepMetadataUseful(f) {
+		// visit the entire corpus before applying kind/time filters. A kind
+		// and time range has its own index.
+		if !unindexed && (len(narrowedConversations) > 0 && grepMetadataUseful(f) || grepRangeEligible(f)) {
 			startupStage = "planning text candidates"
 			left := time.Until(deadline)
 			if left <= 0 {
@@ -154,15 +155,21 @@ func (s *Store) Grep(ctx context.Context, gq format.GrepQuery, f format.Filters)
 			if err := setTimeout(ctx, tx, left); err != nil {
 				return err
 			}
+			if err := grepSettings(ctx, tx, f); err != nil {
+				return err
+			}
 			choice, err := grepPlanChoice(ctx, tx, q, f, gq.Sort == format.SortOldest, deadline)
 			if err != nil {
 				return err
 			}
-			if choice == grepReadsRange {
+			switch choice {
+			case grepReadsRange:
 				candidateSQL = grepRangeCandidates(q, f, narrowedConversations, gq.Sort == format.SortOldest, maxCandidates)
 				candidateArgs = q.args
+			case grepIntersects:
+				candidateSQL = grepCandidates(q, gq.Sort == format.SortOldest)
 			}
-			if choice == grepProbesMetadata {
+			if choice == grepProbesMetadata && len(narrowedConversations) > 0 {
 				startupStage = "resolving filtered messages"
 				left = time.Until(deadline)
 				if left <= 0 {

@@ -424,7 +424,13 @@ func trigramCond(q *query, n *regexq.Query) string {
 // Go's ASCII fold orbits also include long-s and Kelvin: include those
 // explicitly rather than relying on PostgreSQL's locale to fold them.
 // Unsupported syntax or more than 32 alternatives keeps the trigram path.
-func literalRegexpCond(q *query, re *regexp.Regexp) string {
+func literalRegexpCond(q *query, re *regexp.Regexp) string { return literalCond(q, re, false) }
+
+// literalCond is literalRegexpCond. With fewChecks, one folded literal
+// becomes a regexp too: PostgreSQL checks a body against it in half the time
+// of ILIKE, but its index lookup returns up to three times the messages. That
+// pays when a time range drops most of them unread.
+func literalCond(q *query, re *regexp.Regexp, fewChecks bool) string {
 	// Enumeration copies partial strings. Keep that work bounded before
 	// parsing; longer expressions retain the existing trigram condition.
 	if len(re.String()) > maxRegexpLiteralSourceBytes {
@@ -453,7 +459,7 @@ func literalRegexpCond(q *query, re *regexp.Regexp) string {
 	// Folded literals can have many Unicode variants (long-s and Kelvin).
 	// One generated expression avoids rechecking the same large body for each
 	// ILIKE alternative. Preserve the existing enumeration/indexability bounds.
-	if len(literals) > 1 {
+	if len(literals) > 1 || fewChecks {
 		if pattern, ok := foldedLiteralPattern(ast); ok {
 			return "m.text ~ " + q.arg(pattern)
 		}
@@ -796,10 +802,12 @@ func boundedSettings(ctx context.Context, tx pgx.Tx, f format.Filters, conversat
 	if !searchBounded(f) && conversations == nil {
 		return nil
 	}
-	_, err := tx.Exec(ctx, `SELECT set_config('enable_seqscan','off',true),set_config('max_parallel_workers_per_gather','0',true),
-		set_config('work_mem',CASE WHEN pg_size_bytes(current_setting('work_mem'))<pg_size_bytes($1) THEN $1 ELSE current_setting('work_mem') END,true)`, boundedWorkMem)
+	_, err := tx.Exec(ctx, raiseWorkMem+`,set_config('enable_seqscan','off',true),set_config('max_parallel_workers_per_gather','0',true)`, boundedWorkMem)
 	return err
 }
+
+// raiseWorkMem sets the transaction's work_mem to $1, unless it is larger.
+const raiseWorkMem = `SELECT set_config('work_mem',CASE WHEN pg_size_bytes(current_setting('work_mem'))<pg_size_bytes($1) THEN $1 ELSE current_setting('work_mem') END,true)`
 
 // setTimeout sets the transaction's statement_timeout to d.
 func setTimeout(ctx context.Context, tx pgx.Tx, d time.Duration) error {

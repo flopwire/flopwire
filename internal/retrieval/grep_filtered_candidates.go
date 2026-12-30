@@ -6,6 +6,7 @@ import (
 	"errors"
 	"regexp"
 	"regexp/syntax"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -79,6 +80,7 @@ const (
 	grepKeepsPlan      grepChoice = iota
 	grepProbesMetadata            // the metadata cohort's primary keys (grepFilteredCandidates)
 	grepReadsRange                // the kind and time range (grepRangeCandidates)
+	grepIntersects                // the original query, with grepIntersection added to it
 )
 
 // grepRangeCost compares the two sides of a plan that intersects the text
@@ -111,6 +113,45 @@ func grepRangeCost(p grepCandidatePlan) (rows, matches float64, dearer bool) {
 		}
 	}
 	return 0, 0, false
+}
+
+// grepIntersection is a condition that every message with a time meets. The
+// planner cannot see that: it takes a time range with a bound it does not
+// know for a narrow one, and intersects the text index with
+// messages_live_kind_ts_idx.
+//
+// Without it the planner may use the text index alone. For a pattern that its
+// statistics do not hold it assumes one message in 10,000, and too few to
+// make an intersection worthwhile. The index returns far more, from all
+// history, and PostgreSQL checks each one's whole text before its time.
+const grepIntersection = "m.ts<=(SELECT 'infinity'::timestamptz)"
+
+// grepWorkMem holds an exact bitmap of a table of 8 GB. A bitmap over its
+// memory forgets which rows of a page matched, and each row of the page has
+// its text checked.
+const grepWorkMem = "64MB"
+
+// grepSettings gives the candidates of a grep that messages_live_kind_ts_idx
+// can bound grepWorkMem, unless the server allows more.
+func grepSettings(ctx context.Context, tx pgx.Tx, f format.Filters) error {
+	if !grepRangeEligible(f) {
+		return nil
+	}
+	_, err := tx.Exec(ctx, raiseWorkMem, grepWorkMem)
+	return err
+}
+
+// grepIntersectionUseful reports a plan that reads messages from the text
+// index alone, although f's kinds and times drop at least half of them.
+func grepIntersectionUseful(p grepCandidatePlan, f format.Filters) bool {
+	if !grepRangeEligible(f) {
+		return false
+	}
+	if p.Node == "Bitmap Heap Scan" && p.Relation == "messages" && len(p.Plans) == 1 {
+		text, ok := grepGlobalTextRows(p.Plans[0])
+		return ok && 2*p.Rows <= text
+	}
+	return slices.ContainsFunc(p.Plans, func(child grepCandidatePlan) bool { return grepIntersectionUseful(child, f) })
 }
 
 // grepRangeEligible reports filters that messages_live_kind_ts_idx can
@@ -170,48 +211,75 @@ func grepChoiceFor(p grepCandidatePlan, f format.Filters) grepChoice {
 // Planning itself can be expensive on a large trigram index. A savepoint
 // lets only our short statement timeout fall back without aborting the read
 // snapshot. Other errors and caller cancellation remain errors.
-const grepPlanningBudget = 50 * time.Millisecond
+const grepPlanningBudget = 100 * time.Millisecond
 
+// grepPlanChoice reads the plan of q's candidates. For grepIntersects it has
+// added grepIntersection to q.
 func grepPlanChoice(ctx context.Context, tx pgx.Tx, q *query, f format.Filters, oldest bool, deadline time.Time) (grepChoice, error) {
-	if _, err := tx.Exec(ctx, `SAVEPOINT grep_planning`); err != nil {
+	plan, ok, err := grepPlan(ctx, tx, q, oldest, deadline)
+	if err != nil || !ok {
 		return grepKeepsPlan, err
+	}
+	choice := chooseGrep(plan, f)
+	if choice == grepReadsRange || !grepIntersectionUseful(plan, f) {
+		return choice, nil
+	}
+	conds := q.conds
+	q.conds = append(slices.Clone(conds), grepIntersection)
+	plan, ok, err = grepPlan(ctx, tx, q, oldest, deadline)
+	if err == nil && ok {
+		// On a small table the planner may prefer to read the range, which
+		// it now takes for a narrow one, without the text index.
+		if rows, _, _ := grepRangeCost(plan); rows > 0 {
+			return grepIntersects, nil
+		}
+	}
+	q.conds = conds
+	return choice, err
+}
+
+// grepPlan is the plan of q's candidates; ok is false when planning took more
+// than its budget.
+func grepPlan(ctx context.Context, tx pgx.Tx, q *query, oldest bool, deadline time.Time) (plan grepCandidatePlan, ok bool, err error) {
+	if _, err := tx.Exec(ctx, `SAVEPOINT grep_planning`); err != nil {
+		return plan, false, err
 	}
 	left := time.Until(deadline)
 	if left <= 0 {
-		return grepKeepsPlan, context.DeadlineExceeded
+		return plan, false, context.DeadlineExceeded
 	}
 	if err := setTimeout(ctx, tx, min(left, grepPlanningBudget)); err != nil {
-		return grepKeepsPlan, err
+		return plan, false, err
 	}
 	var raw []byte
-	err := tx.QueryRow(ctx, `EXPLAIN (FORMAT JSON) `+grepCandidates(q, oldest), q.args...).Scan(&raw)
+	err = tx.QueryRow(ctx, `EXPLAIN (FORMAT JSON) `+grepCandidates(q, oldest), q.args...).Scan(&raw)
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if ctx.Err() != nil || time.Until(deadline) <= 0 || !errors.As(err, &pgErr) || pgErr.Code != "57014" || !strings.Contains(pgErr.Message, "statement timeout") {
-			return grepKeepsPlan, err
+			return plan, false, err
 		}
 		if _, rollbackErr := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT grep_planning`); rollbackErr != nil {
-			return grepKeepsPlan, rollbackErr
+			return plan, false, rollbackErr
 		}
 	}
 	if _, releaseErr := tx.Exec(ctx, `RELEASE SAVEPOINT grep_planning`); releaseErr != nil {
-		return grepKeepsPlan, releaseErr
+		return plan, false, releaseErr
 	}
 	left = time.Until(deadline)
 	if left <= 0 {
-		return grepKeepsPlan, context.DeadlineExceeded
+		return plan, false, context.DeadlineExceeded
 	}
 	if timeoutErr := setTimeout(ctx, tx, left); timeoutErr != nil {
-		return grepKeepsPlan, timeoutErr
+		return plan, false, timeoutErr
 	}
 	if err != nil {
-		return grepKeepsPlan, nil
+		return plan, false, nil
 	}
 	var plans []struct{ Plan grepCandidatePlan }
 	if json.Unmarshal(raw, &plans) != nil || len(plans) != 1 {
-		return grepKeepsPlan, nil
+		return plan, false, nil
 	}
-	return chooseGrep(plans[0].Plan, f), nil
+	return plans[0].Plan, true, nil
 }
 
 func grepMetadataUseful(f format.Filters) bool {
