@@ -298,7 +298,7 @@ func (s *Store) startGrepWalk(ctx context.Context, w *grepWalk) error {
 		return err
 	}
 	w.tx = tx
-	if err = setTimeout(ctx, tx, min(budget(ctx), time.Until(w.expires))); err != nil {
+	if err = readSettings(ctx, tx, min(budget(ctx), time.Until(w.expires))); err != nil {
 		return err
 	}
 	var narrowedConversations []string
@@ -312,7 +312,7 @@ func (s *Store) startGrepWalk(ctx context.Context, w *grepWalk) error {
 		}
 		if complete {
 			narrowedConversations = ids
-			q.where("m.conversation_id=ANY(" + q.arg(ids) + "::uuid[])")
+			q.inConversations(ids)
 		} else if cond == "" {
 			return fmt.Errorf("%w: the selected session tree exceeds %d conversations; narrow the session or use an indexable pattern", ErrBadRequest, grepConvCap)
 		}
@@ -323,16 +323,20 @@ func (s *Store) startGrepWalk(ctx context.Context, w *grepWalk) error {
 	// No SQL LIMIT: exhaustion means the frozen candidate set was traversed.
 	order := " ORDER BY m.ts DESC NULLS LAST,m.id"
 	if w.query.Sort == format.SortOldest {
-		order = " ORDER BY m.ts NULLS LAST,m.id"
+		order = " ORDER BY " + oldestFirst
 	}
-	candidateSQL, candidateArgs := `SELECT m.id FROM `+from+` WHERE `+q.sql()+order, q.args
+	candidateSQL, candidateArgs := `SELECT m.id FROM `+q.source()+` WHERE `+q.sql()+order, q.args
 	if !w.query.Fixed && len(narrowedConversations) > 0 && grepMetadataUseful(w.filters) && grepMetadataStreamEligible(w.re) {
 		deadline := time.Now().Add(min(budget(ctx), time.Until(w.expires)))
-		broad, planErr := grepPlanNeedsMetadata(ctx, tx, q, w.query.Sort == format.SortOldest, deadline)
+		choice, planErr := grepPlanChoice(ctx, tx, q, w.filters, w.query.Sort == format.SortOldest, deadline)
 		if planErr != nil {
 			return planErr
 		}
-		if broad {
+		if choice == grepReadsRange {
+			candidateSQL = grepRangeCandidates(q, w.filters, narrowedConversations, w.query.Sort == format.SortOldest, 0)
+			candidateArgs = q.args
+		}
+		if choice == grepProbesMetadata {
 			_, complete, metadataErr := grepMetadataCandidates(ctx, tx, w.filters, narrowedConversations)
 			if metadataErr != nil {
 				return metadataErr
@@ -493,7 +497,7 @@ func (s *Store) authorizeGrepPage(ctx context.Context, w *grepWalk, seq int) (*f
 		args := append(q.args, ids, hashes)
 		idArg := "$" + strconv.Itoa(len(q.args)+1)
 		hashArg := "$" + strconv.Itoa(len(q.args)+2)
-		rows, err := tx.Query(ctx, `SELECT `+hitCols+`,m.text FROM unnest(`+idArg+`::uuid[],`+hashArg+`::bytea[]) WITH ORDINALITY page(id,hash,n) JOIN `+from+` ON m.id=page.id WHERE `+q.sql()+` AND octet_length(m.text)<=`+strconv.Itoa(grepContinuationBody)+` AND sha256(convert_to(m.text,'UTF8'))=page.hash ORDER BY page.n`, args...)
+		rows, err := tx.Query(ctx, `SELECT `+hitCols+`,m.text FROM unnest(`+idArg+`::uuid[],`+hashArg+`::bytea[]) WITH ORDINALITY page(id,hash,n) JOIN LATERAL (SELECT * FROM messages WHERE id=page.id OFFSET 0) m ON true`+strings.TrimPrefix(messagesFirst, "messages m")+` WHERE `+q.sql()+` AND octet_length(m.text)<=`+strconv.Itoa(grepContinuationBody)+` AND sha256(convert_to(m.text,'UTF8'))=page.hash ORDER BY page.n`, args...)
 		if err != nil {
 			return err
 		}

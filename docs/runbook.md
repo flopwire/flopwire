@@ -432,6 +432,24 @@ docker compose up -d --wait postgres
 A change to any of them needs a Postgres restart, which `up -d` performs.
 The server reconnects on its own.
 
+Migration 023 adds `messages_live_kind_ts_idx`, which bounds a search by kind
+and time. Building it blocks writes to `messages`. On a server with millions
+of messages, build it while the server runs, immediately before the upgrade.
+Download the new release first: v0.7.1 and earlier can use the index in a slow
+plan.
+
+```sql
+SET statement_timeout = 0;
+CREATE INDEX CONCURRENTLY messages_live_kind_ts_idx ON messages (kind, ts)
+  WHERE NOT superseded AND on_active_path IS NOT FALSE;
+SELECT indisvalid FROM pg_index
+  WHERE indexrelid = 'messages_live_kind_ts_idx'::regclass;
+```
+
+The last statement must return `t`. If it returns `f`, run
+`DROP INDEX CONCURRENTLY messages_live_kind_ts_idx` and build it again. The
+migration adopts a valid index with this definition.
+
 Keep the text histogram wide. Migration 019 sets `messages.text` to 1000
 statistics buckets and analyzes a table that already has messages; without
 it the planner reads every trigram candidate of a common literal before

@@ -103,6 +103,9 @@ func spent(ctx context.Context, b time.Duration, err error) error {
 type query struct {
 	conds []string
 	args  []any
+	// bounded says that conds limit messages by start time, kind or
+	// conversation.
+	bounded bool
 }
 
 func (q *query) arg(v any) string {
@@ -148,6 +151,35 @@ func lastActivity(c string) string {
 const from = `messages m JOIN ` + visible + ` c ON c.id=m.conversation_id JOIN devices d ON d.id=c.device_id
 	JOIN users u ON u.id=c.user_id LEFT JOIN sources s ON s.id=m.source_id
 	LEFT JOIN sources rs ON rs.id=c.source_id`
+
+// messagesFirst is from, with each message's conversation, device and user
+// looked up from the message. OFFSET 0 keeps the lookups from flattening, so
+// no plan can read messages once per conversation. Postgres would choose that
+// with messages_live_kind_ts_idx when it expects one row: a start time newer
+// than the table's statistics looks empty to it, and the whole range, text
+// checks included, was read again for every conversation.
+const messagesFirst = `messages m
+	JOIN LATERAL (SELECT * FROM conversations WHERE id=m.conversation_id AND hidden_at IS NULL OFFSET 0) c ON true
+	JOIN LATERAL (SELECT * FROM devices WHERE id=c.device_id OFFSET 0) d ON true
+	JOIN LATERAL (SELECT * FROM users WHERE id=c.user_id OFFSET 0) u ON true LEFT JOIN sources s ON s.id=m.source_id
+	LEFT JOIN sources rs ON rs.id=c.source_id`
+
+// source is what q selects candidate messages from. A start time, kinds or a
+// list of conversations bound the messages themselves, so they are read first.
+// Without any, a filter on conversations may be the only bound, and the
+// planner stays free to start from them.
+func (q *query) source() string {
+	if q.bounded {
+		return messagesFirst
+	}
+	return from
+}
+
+// inConversations keeps q to the messages of the conversations ids.
+func (q *query) inConversations(ids []string) {
+	q.where("m.conversation_id=ANY(" + q.arg(ids) + "::uuid[])")
+	q.bounded = true
+}
 
 // hitCols are scanned by scanHit, in order.
 const hitCols = `m.id::text,c.id::text,c.agent,c.session_id,COALESCE(c.title,''),COALESCE(c.repo_root,c.cwd,''),d.name,u.email,c.branches,
@@ -338,13 +370,22 @@ func sessionTree(q *query, session string) string {
 		SELECT id FROM tree))`
 }
 
+// searchedKinds is every kind the messages table admits except injected.
+const searchedKinds = `kind IN ('unknown','user','assistant','tool_call','tool_result','thinking','system','agent_message')`
+
 // hitFilters is filters for search and find: they also leave out injected
 // rows (CLAUDE.md, AGENTS.md, system reminders) unless f names kinds, as
 // the local index does (decision D6). Context and conversation show them.
 func hitFilters(q *query, f format.Filters) error {
 	if len(f.Kinds) == 0 {
 		q.where("m.kind<>'injected'")
+		if !f.Since.IsZero() {
+			// The same condition as a list, which messages_live_kind_ts_idx
+			// can look up.
+			q.where("m." + searchedKinds)
+		}
 	}
+	q.bounded = q.bounded || !f.Since.IsZero() || len(f.Kinds) > 0
 	if len(f.Kinds) == 1 && f.Kinds[0] == "tool_call" {
 		// A constant lets generic prepared plans prove the partial trigram
 		// index predicate. Keep the shared filters (including kind) intact.
@@ -720,10 +761,44 @@ func (s *Store) readTransaction(ctx context.Context, b time.Duration, opts pgx.T
 		defer cancel()
 		_ = tx.Rollback(rctx)
 	}()
-	if err := setTimeout(ctx, tx, b); err != nil {
+	if err := readSettings(ctx, tx, b); err != nil {
 		return cutShort(ctx, err)
 	}
 	return cutShort(ctx, fn(tx))
+}
+
+// readSettings sets the transaction's statement_timeout to d, and a plan for
+// each statement's own values: what a search costs depends on how much its
+// dates, kinds and words select, which a cached generic plan ignores.
+func readSettings(ctx context.Context, tx pgx.Tx, d time.Duration) error {
+	_, err := tx.Exec(ctx, `SELECT set_config('statement_timeout',$1,true),set_config('plan_cache_mode','force_custom_plan',true)`,
+		strconv.FormatInt(max(d.Milliseconds(), 1), 10))
+	return err
+}
+
+// boundedWorkMem is the least work_mem of the probes of a search that a start
+// time, a session or a list of conversations bounds.
+const boundedWorkMem = "32MB"
+
+// boundedSettings prepares the transaction for the probes of a search whose
+// filters bound it. At the default 4MB of work_mem a bitmap over a large
+// table forgets which rows of a page matched and rechecks the whole page. A
+// parallel plan would take the larger memory once per worker and share its
+// bitmaps through /dev/shm, 64MB in a container by default, and a probe stops
+// too early to gain from workers. Ranking and grep read every match, gain
+// from workers, and keep the server's settings.
+//
+// A probe stops at a limit, so the planner may expect a scan of the whole
+// table to meet enough matches early. Messages lie in the table by age: a scan
+// from its start reads all older ones before the first match of a recent
+// range. The indexes start inside the range.
+func boundedSettings(ctx context.Context, tx pgx.Tx, f format.Filters, conversations []string) error {
+	if !searchBounded(f) && conversations == nil {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `SELECT set_config('enable_seqscan','off',true),set_config('max_parallel_workers_per_gather','0',true),
+		set_config('work_mem',CASE WHEN pg_size_bytes(current_setting('work_mem'))<pg_size_bytes($1) THEN $1 ELSE current_setting('work_mem') END,true)`, boundedWorkMem)
+	return err
 }
 
 // setTimeout sets the transaction's statement_timeout to d.

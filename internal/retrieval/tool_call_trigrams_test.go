@@ -216,9 +216,20 @@ func TestToolCallScopedMetadataPath(t *testing.T) {
 	}
 	defer pool.Close()
 	adapter := &Store{Pool: pool}
-	p, err := adapter.Grep(ctx, format.GrepQuery{Pattern: "needlealpha", Limit: 500}, format.Filters{Agent: "claude", Kinds: []string{"tool_call"}, Until: time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)})
-	if err != nil || p.Truncated || !p.Exact || p.Total != 10 {
-		t.Fatalf("page=%+v err=%v", p, err)
+	var p *format.Page
+	for _, indexed := range []bool{true, false} {
+		if !indexed {
+			// Without the kind and time index the plan rechecks global text
+			// matches, the case under test. With it the plan starts from the
+			// kind, and the answer is the same.
+			if _, err := s.Pool.Exec(ctx, `DROP INDEX messages_live_kind_ts_idx`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		p, err = adapter.Grep(ctx, format.GrepQuery{Pattern: "needlealpha", Limit: 500}, format.Filters{Agent: "claude", Kinds: []string{"tool_call"}, Until: time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)})
+		if err != nil || p.Truncated || !p.Exact || p.Total != 10 {
+			t.Fatalf("indexed=%v page=%+v err=%v", indexed, p, err)
+		}
 	}
 	if !tr.metadata || !tr.filtered {
 		t.Fatalf("partial GIN bypassed scoped metadata selection: metadata=%v filtered=%v", tr.metadata, tr.filtered)

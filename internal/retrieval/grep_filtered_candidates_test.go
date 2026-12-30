@@ -171,7 +171,7 @@ func (tr *filteredGrepTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d
 	if strings.Contains(data.SQL, "LIMIT 20001") {
 		tr.metadata = true
 	}
-	if strings.Contains(data.SQL, "DECLARE grep_candidates") && strings.Contains(data.SQL, "JOIN LATERAL") {
+	if strings.Contains(data.SQL, "DECLARE grep_candidates") && strings.Contains(data.SQL, "eligible(id)") {
 		tr.filtered = true
 	}
 	return ctx
@@ -262,6 +262,16 @@ func TestGrepFilteredAdaptivePathUsesPrimaryKeyProbes(t *testing.T) {
 	}
 	defer pool.Close()
 	store := &Store{Pool: pool}
+	indexed, err := store.Grep(ctx, format.GrepQuery{Pattern: "literalmarker", Limit: 500}, format.Filters{Agent: "claude", Kinds: []string{"assistant"}})
+	if err != nil || indexed.Truncated || !indexed.Exact || indexed.Total != 10 {
+		t.Fatalf("with the kind and time index: %+v %v", indexed, err)
+	}
+	// Without the kind and time index the plan rechecks global text matches,
+	// the case under test. With it the plan starts from the kind: the answer
+	// above is the same.
+	if _, err := s.Pool.Exec(ctx, `DROP INDEX messages_live_kind_ts_idx`); err != nil {
+		t.Fatal(err)
+	}
 	// Fixed strings and their equivalent regex must both avoid globally
 	// rechecking tool bodies that the metadata filters exclude.
 	for _, fixed := range []bool{false, true} {
@@ -336,8 +346,8 @@ func TestGrepPlanningTimeoutFallsBackInSameSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	use, err := grepPlanNeedsMetadata(ctx, tx, q, false, time.Now().Add(time.Second))
-	if err != nil || use {
+	use, err := grepPlanChoice(ctx, tx, q, format.Filters{}, false, time.Now().Add(time.Second))
+	if err != nil || use != grepKeepsPlan {
 		t.Fatalf("planning timeout fallback: use=%v err=%v", use, err)
 	}
 	if time.Since(start) > 250*time.Millisecond {
@@ -376,10 +386,10 @@ func TestGrepPlanningDoesNotMaskErrorsOrCallerDeadline(t *testing.T) {
 		} else {
 			q.where("grep_nonexistent_function()")
 		}
-		use, err := grepPlanNeedsMetadata(queryCtx, tx, q, false, time.Now().Add(time.Second))
+		use, err := grepPlanChoice(queryCtx, tx, q, format.Filters{}, false, time.Now().Add(time.Second))
 		cancel()
 		tx.Rollback(ctx)
-		if err == nil || use {
+		if err == nil || use != grepKeepsPlan {
 			t.Fatalf("masked error: use=%v err=%v", use, err)
 		}
 		if callerDeadline {
