@@ -40,9 +40,13 @@ the [release gate](#release-gate) also calls.
    times per binary in ABBA blocks: A, B, B, A, A, B. Neither binary
    always runs first, so drift during the job does not favour one side.
    With an even run count each binary leads equally often; with an odd
-   count A leads one pair more. Both binaries run on the same runner and
-   the same corpus. The harness is B's for both runs; only the binary
-   under test changes.
+   count A leads one pair more. The harness is B's for both runs; only the
+   binary under test changes.
+
+   In the workflow each pair, one A and one B, has its own runner
+   (`--pair N`), and the pairs run at the same time on equal corpora.
+   `flopwire bench ab-merge` compares them. It fails when a pair is missing
+   or ran other commits, so the gate never passes on part of the runs.
 5. The step summary and the `perf-nightly` artifact hold every run's
    record, the median records `A.json` and `B.json`, and the comparison
    `ab.json` and `ab.md`.
@@ -70,7 +74,7 @@ On the release PR:
 3. `perf-gate` fails on `REGRESSED`, on `BASELINE_FAILED` and when the
    bench did not finish. It passes only on `CLEAN`.
 
-A run takes about 17 minutes. A new push to the release branch cancels
+A run takes about 7 minutes. A new push to the release branch cancels
 the run in progress.
 
 To release with a regression, accept it first: move the pin in a PR that
@@ -83,18 +87,22 @@ PR, to rerun the gate.
 
 A metric regresses when all of these are true:
 
-- B's median grew by more than 20% over A's median.
-- B's median grew by more than the metric's minimum change (see the table
-  under [Format](#format)).
-- Every B run is above every A run.
+- B grew by more than 20% over A.
+- B grew by more than the metric's minimum change (see the table under
+  [Format](#format)).
+- B is above A in every pair.
 
-The last rule rejects runner noise: a median shift whose runs overlap is
-shown as `noise (runs overlap)` and is not a regression. A check (expected
+Runners differ in speed, so the workflow compares only the two runs of a
+pair: the growth is the median of the pairs' growths. A shift that some
+pair does not show is `noise (not in every pair)` and not a regression. On
+one machine, without `--pair`, the growth is that of the medians, and every
+B run must be above every A run. A check (expected
 hits, read round-trips) regresses when it fails in any B run and passes in
 every A run. A changed hit count is reported, not counted.
 
 The `A spread` and `B spread` columns are (max - min) / median of one
-binary's runs. They measure the noise of the runner. When A and B are the
+binary's runs. They measure the noise, and between pairs also how the
+runners differ. When A and B are the
 same commit, the run is an A/A noise measurement.
 
 ### Accept a regression

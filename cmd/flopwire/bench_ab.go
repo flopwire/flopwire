@@ -7,6 +7,7 @@ package main
 // both on a hosted runner; see docs/perf/README.md.
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -172,6 +173,7 @@ type abSummary struct {
 	AIndexMB    float64       `json:"a_index_mb"`
 	BIndexMB    float64       `json:"b_index_mb"`
 	WallS       float64       `json:"wall_s"`
+	Paired      bool          `json:"paired,omitempty"` // each pair ran on its own machine
 }
 
 func benchAB(ctx context.Context, args []string, stdout io.Writer) error {
@@ -183,6 +185,7 @@ func benchAB(ctx context.Context, args []string, stdout io.Writer) error {
 	scratch := fs.String("scratch", "", "scratch directory (required)")
 	out := fs.String("out", "", "directory for the per-run records and the comparison (required)")
 	runs := fs.Int("runs", 3, "runs per binary, in ABBA blocks: A,B,B,A,A,B for 3")
+	pair := fs.Int("pair", 0, "run only this pair of the ABBA order, one A and one B, for bench ab-merge (0: all)")
 	warm := fs.Bool("warm", true, "read the whole corpus once before the first run, so neither binary meets a cold file cache")
 	queries := fs.String("queries", "", "query set (default <home>/queries.yaml)")
 	parts := fs.String("only", "index,fresh,queries", "parts to run each time")
@@ -193,8 +196,8 @@ func benchAB(ctx context.Context, args []string, stdout io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *binA == "" || *binB == "" || *scratch == "" || *out == "" || *runs < 1 {
-		return errors.New("usage: flopwire bench ab --a BIN --b BIN --home DIR --scratch DIR --out DIR [--runs 3]")
+	if *binA == "" || *binB == "" || *scratch == "" || *out == "" || *runs < 1 || *pair < 0 {
+		return errors.New("usage: flopwire bench ab --a BIN --b BIN --home DIR --scratch DIR --out DIR [--runs 3 | --pair N]")
 	}
 	home, claudeDir, codexHome, devinDB := hf.resolve()
 	if *queries == "" {
@@ -241,8 +244,12 @@ func benchAB(ctx context.Context, args []string, stdout io.Writer) error {
 		}
 		fmt.Fprintf(os.Stderr, "bench ab: read %.2fGB of the corpus into the file cache in %s\n", float64(n)/1e9, time.Since(wt).Round(time.Second))
 	}
-	count := map[string]int{}
-	for k, si := range abOrder(*runs) {
+	order, count := abOrder(*runs), map[string]int{}
+	if *pair > 0 {
+		order = abOrder(*pair)[2*(*pair-1):]
+		count["A"], count["B"] = *pair-1, *pair-1
+	}
+	for k, si := range order {
 		sd := sides[si]
 		count[sd.name]++
 		i := count[sd.name]
@@ -254,7 +261,7 @@ func benchAB(ctx context.Context, args []string, stdout io.Writer) error {
 			b := &bench{exe: sd.bin, scratch: dir, claude: claudeDir, codex: codexHome, devin: devinDB, home: home, opencodeDB: capabilities[sd.bin]}
 			res := &accResults{}
 			rt := time.Now()
-			fmt.Fprintf(os.Stderr, "bench ab: run %d/%d, %s %d (%s)\n", k+1, 2**runs, sd.name, i, sd.bin)
+			fmt.Fprintf(os.Stderr, "bench ab: run %d/%d, %s %d (%s)\n", k+1, len(order), sd.name, i, sd.bin)
 			if err := os.MkdirAll(dir, 0o755); err != nil {
 				return err
 			}
@@ -287,13 +294,110 @@ func benchAB(ctx context.Context, args []string, stdout io.Writer) error {
 	}
 	sum := summarizeAB(all, *threshold)
 	sum.WallS = time.Since(t0).Seconds()
+	data, err := json.MarshalIndent(all, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(*out, abRunsFile), append(data, '\n'), 0o644); err != nil {
+		return err
+	}
+	return writeABRecords(*out, stdout, all, sum, *strict)
+}
+
+// abRunsFile holds the runs of one bench ab, for bench ab-merge.
+const abRunsFile = "runs.json"
+
+// writeABRecords writes each side's median record and the comparison.
+func writeABRecords(out string, stdout io.Writer, all []abRun, sum *abSummary, strict bool) error {
 	medA, medB := medianRecord(runsOf(all, "A")), medianRecord(runsOf(all, "B"))
 	for name, rec := range map[string]*accRecord{"A.json": medA, "B.json": medB} {
-		if err := writeAccRecord(filepath.Join(*out, name), rec); err != nil {
+		if err := writeAccRecord(filepath.Join(out, name), rec); err != nil {
 			return err
 		}
 	}
-	return writeAB(*out, stdout, sum, *strict)
+	return writeAB(out, stdout, sum, strict)
+}
+
+// benchABMerge compares the pairs that `bench ab --pair N` ran, each on its
+// own machine. Every pair from 1 to --pairs must be there, of the same
+// commits and corpus: a missing one is an error, never a smaller comparison.
+func benchABMerge(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("bench ab-merge", flag.ContinueOnError)
+	out := fs.String("out", "", "directory for the records and the comparison (required)")
+	pairs := fs.Int("pairs", 3, "how many pairs were run")
+	threshold := fs.Float64("threshold", regressionDefault, "relative growth of a median that counts as a regression")
+	strict := fs.Bool("strict", false, "exit nonzero when the verdict is REGRESSED")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *out == "" || *pairs < 1 || fs.NArg() != *pairs {
+		return errors.New("usage: flopwire bench ab-merge --out DIR --pairs N PAIR_DIR... (N directories)")
+	}
+	if err := os.MkdirAll(*out, 0o755); err != nil {
+		return err
+	}
+	var all []abRun
+	var wall float64
+	var first, failed, ran *abSummary
+	for _, dir := range fs.Args() {
+		var sum abSummary
+		if err := readABFile(filepath.Join(dir, "ab.json"), &sum); err != nil {
+			return err
+		}
+		if first == nil {
+			first = &sum
+		}
+		if sum.A.Commit != first.A.Commit || sum.B.Commit != first.B.Commit {
+			return fmt.Errorf("%s compares other commits than %s", dir, fs.Arg(0))
+		}
+		if sum.Verdict == verdictBaselineFailed {
+			failed = &sum
+			continue
+		}
+		if ran == nil {
+			ran = &sum
+		}
+		if sum.Corpus != ran.Corpus {
+			return fmt.Errorf("%s ran on another corpus than the pairs before it", dir)
+		}
+		var runs []abRun
+		if err := readABFile(filepath.Join(dir, abRunsFile), &runs); err != nil {
+			return err
+		}
+		all, wall = append(all, runs...), max(wall, sum.WallS)
+	}
+	if failed != nil {
+		return writeAB(*out, stdout, failed, *strict)
+	}
+	seen := map[string]bool{}
+	for _, r := range all {
+		id := fmt.Sprintf("%s-%d", r.Side, r.N)
+		if (r.Side != "A" && r.Side != "B") || r.N < 1 || r.N > *pairs || seen[id] || r.Record == nil {
+			return fmt.Errorf("unexpected run %s", id)
+		}
+		seen[id] = true
+		if err := writeAccRecord(filepath.Join(*out, id+".json"), r.Record); err != nil {
+			return err
+		}
+	}
+	if len(seen) != 2**pairs {
+		return fmt.Errorf("%d runs of %d", len(seen), 2**pairs)
+	}
+	slices.SortFunc(all, func(x, y abRun) int { return cmp.Or(cmp.Compare(x.N, y.N), strings.Compare(x.Side, y.Side)) })
+	sum := summarizePairs(all, *threshold)
+	sum.WallS = wall
+	return writeABRecords(*out, stdout, all, sum, *strict)
+}
+
+func readABFile(path string, v any) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(data, v); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	return nil
 }
 
 // writeAB writes ab.json and ab.md and prints the markdown.
@@ -511,6 +615,82 @@ func summarizeAB(all []abRun, threshold float64) *abSummary {
 	return s
 }
 
+// summarizePairs is summarizeAB for pairs that ran on different machines:
+// run N of A and of B shared one. Machines differ more than builds do, so
+// only runs of a pair are compared. A metric regresses when the median of
+// the pairs' growth passes the threshold, the median of their differences
+// passes the minimum change, and B is above A in every pair.
+func summarizePairs(all []abRun, threshold float64) *abSummary {
+	s := summarizeAB(all, threshold)
+	s.Paired = true
+	var cpus []string
+	for _, r := range all {
+		if !slices.Contains(cpus, r.Record.Machine.CPUModel) {
+			cpus = append(cpus, r.Record.Machine.CPUModel)
+		}
+	}
+	s.Machine.CPUModel = strings.Join(cpus, " / ")
+	byPair := func(side, name string) map[int]accMetric {
+		out := map[int]accMetric{}
+		for _, r := range all {
+			for _, m := range r.Record.Metrics {
+				if r.Side == side && m.Name == name {
+					out[r.N] = m
+				}
+			}
+		}
+		return out
+	}
+	s.Regressions = 0
+	for i := range s.Metrics {
+		m := &s.Metrics[i]
+		if m.OnlyInA || m.OnlyInB {
+			continue
+		}
+		a, b := byPair("A", m.Name), byPair("B", m.Name)
+		var growth, diff []float64
+		var minimum float64
+		above := true
+		for n, y := range b {
+			x, ok := a[n]
+			if !ok {
+				continue
+			}
+			minimum = minRegression(y)
+			diff = append(diff, y.Value-x.Value)
+			above = above && y.Value > x.Value
+			switch {
+			case x.Value > 0:
+				growth = append(growth, (y.Value-x.Value)/x.Value)
+			case y.Value > 0:
+				growth = append(growth, 1e9)
+			default:
+				growth = append(growth, 0)
+			}
+		}
+		m.MedianRule, m.Regress = false, false
+		if len(growth) == 0 {
+			continue
+		}
+		m.Change = median(growth)
+		m.MedianRule = m.Change > threshold && median(diff) > minimum
+		m.Regress = m.MedianRule && above
+		if m.Regress {
+			s.Regressions++
+		}
+	}
+	for _, c := range s.Checks {
+		if c.Regress {
+			s.Regressions++
+		}
+	}
+	s.Verdict = verdictClean
+	if s.Regressions > 0 {
+		s.Verdict = verdictRegressed
+	}
+	return s
+}
+
 func short(sha string) string {
 	if len(sha) > 12 {
 		return sha[:12]
@@ -536,10 +716,14 @@ func (s *abSummary) markdown() string {
 		fmt.Fprintf(&b, "%s\n%s\n%s\n", fence, tail(s.Error, 3000), fence)
 		return b.String()
 	}
-	fmt.Fprintf(&b, "Baseline (A) `%s`, candidate (B) `%s`. %d runs each, in ABBA blocks (A,B,B,A,...) after warming the file cache, on one runner (%s, %d cores, %.0fGB RAM). Corpus: %d files, %.2fGB. Took %s.\n\n",
-		short(s.A.Commit), short(s.B.Commit), s.Runs, s.Machine.CPUModel, s.Machine.Cores, float64(s.Machine.RAMBytes)/(1<<30),
+	where, rule, overlap := "on one runner", "every B run is above every A run", "noise (runs overlap)"
+	if s.Paired {
+		where, rule, overlap = "each pair on its own runner", "B is above A in every pair. The change is the median of the pairs' changes", "noise (not in every pair)"
+	}
+	fmt.Fprintf(&b, "Baseline (A) `%s`, candidate (B) `%s`. %d runs each, in ABBA blocks (A,B,B,A,...) after warming the file cache, %s (%s, %d cores, %.0fGB RAM). Corpus: %d files, %.2fGB. Took %s.\n\n",
+		short(s.A.Commit), short(s.B.Commit), s.Runs, where, s.Machine.CPUModel, s.Machine.Cores, float64(s.Machine.RAMBytes)/(1<<30),
 		s.Corpus.Files, float64(s.Corpus.Bytes)/1e9, (time.Duration(s.WallS) * time.Second).String())
-	fmt.Fprintf(&b, "A metric regresses when B's median grew by more than %.0f%% and by more than its minimum change (docs/perf/README.md), and every B run is above every A run. Spread is (max-min)/median of one binary's runs: the noise.\n\n", 100*s.Threshold)
+	fmt.Fprintf(&b, "A metric regresses when B's median grew by more than %.0f%% and by more than its minimum change (docs/perf/README.md), and %s. Spread is (max-min)/median of one binary's runs: the noise.\n\n", 100*s.Threshold, rule)
 	b.WriteString("| metric | A median | B median | change | A spread | B spread | limit | flag |\n|---|---|---|---|---|---|---|---|\n")
 	num := func(v float64, unit string) string { return strconv.FormatFloat(v, 'f', 1, 64) + unit }
 	for _, m := range s.Metrics {
@@ -556,7 +740,7 @@ func (s *abSummary) markdown() string {
 		case m.Regress:
 			flag = "**REGRESSED**"
 		case m.MedianRule:
-			flag = "noise (runs overlap)"
+			flag = overlap
 		}
 		fmt.Fprintf(&b, "| %s | %s | %s | %s | %.0f%% | %.0f%% | < %s | %s |\n", m.Name, a, bv, change, 100*m.ASpread, 100*m.BSpread, num(m.Limit, m.Unit), flag)
 	}

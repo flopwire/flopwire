@@ -45,7 +45,7 @@ Two tiers run in CI:
    - Bulk (reparse, rules upgrade, delete): linear, cost ratio ≤ 12× at k=8.
    - Incremental (append parse, one retrieval page): constant in session/corpus size, ratio ≤ 2×.
 7. **Retrieval pagination:** `sessions` uses a keyset cursor on its sort key `(last_activity_at, id)` and read outline one on `(ordinal, id)`. Both return a more flag (`has_more`, `outline_more`) and a cursor instead of an exact `count(*)` total.
-8. **Release tier:** the A/B bench on the synthetic corpus gates the release-please PR (`perf-gate`) and runs nightly as the primary drift signal. A metric regresses only when B's median grew by more than 20% and by more than its minimum change, and every B run is above every A run. The real-corpus `flopwire bench acceptance` run is an optional reality check; `scripts/acceptance.sh` diffs its record against the previous one.
+8. **Release tier:** the A/B bench on the synthetic corpus gates the release-please PR (`perf-gate`) and runs nightly as the primary drift signal. A metric regresses only when B grew by more than 20% and by more than its minimum change, and B is above A in every pair of runs; the two runs of a pair share a runner (docs/perf/README.md). The real-corpus `flopwire bench acceptance` run is an optional reality check; `scripts/acceptance.sh` diffs its record against the previous one.
 9. **Device side mirrors the server:** SQLite `EXPLAIN QUERY PLAN` checks for hot local queries, N vs 8N on local index apply via a counting driver hook, heap/alloc bounds on scan, chunk and parse.
 
 Out of scope: web bundle budgets (admin-only console) and HTTP load tests.

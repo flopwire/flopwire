@@ -23,11 +23,14 @@ permissions:
   contents: read
 
 jobs:
-  # The gate: the tag is a semantic version on main, tests pass, and the
+  # The gate: the tag is a semantic version on main, tests passed, and the
   # tagged build prints the tag as its version.
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
+      checks: read
     env:
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
     steps:
@@ -46,7 +49,22 @@ jobs:
         with:
           go-version: "1.27.5"
           cache: true
-      - run: go test ./...
+      # The merge queue ran the full suite on this commit or, for a release
+      # commit, on its parent (ci-scope.yml). Test here only without that.
+      - name: Find the commit's checks
+        id: checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha=$(git rev-parse HEAD)
+          passed=$(gh api "repos/$GH_REPO/commits/$sha/check-runs?per_page=100" --paginate --jq '.check_runs[]
+            | select(.app.slug == "github-actions" and .conclusion == "success") | .name' |
+            grep -xE 'test|e2e-sync' | sort -u | wc -l) || passed=0
+          echo "$passed of 2 required checks passed on $sha"
+          echo "tested=$([ "$passed" -eq 2 ] && echo true || echo false)" >>"$GITHUB_OUTPUT"
+      - if: steps.checks.outputs.tested != 'true'
+        run: go test ./...
       - name: Build and verify tagged CLI
         run: |
           go build -trimpath -ldflags="-X main.version=$RELEASE_TAG" -o /tmp/flopwire ./cmd/flopwire

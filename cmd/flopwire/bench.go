@@ -38,7 +38,8 @@ import (
 const benchUsage = `usage: flopwire bench acceptance --scratch DIR [--home DIR] [--exe BIN] [--only index,fresh,queries,report] [--json PATH]
        flopwire bench compare [--strict] OLD|DIR NEW
        flopwire bench corpus --out DIR [--seed N] [--size 1.5GB] [--verify]
-       flopwire bench ab --a BIN --b BIN --home DIR --scratch DIR --out DIR [--runs 3]`
+       flopwire bench ab --a BIN --b BIN --home DIR --scratch DIR --out DIR [--runs 3 | --pair N]
+       flopwire bench ab-merge --out DIR --pairs N PAIR_DIR...`
 
 func benchCmd(ctx context.Context, args []string) error {
 	if len(args) == 0 {
@@ -51,6 +52,8 @@ func benchCmd(ctx context.Context, args []string) error {
 		return benchCorpus(ctx, args[1:], os.Stdout)
 	case "ab":
 		return benchAB(ctx, args[1:], os.Stdout)
+	case "ab-merge":
+		return benchABMerge(args[1:], os.Stdout)
 	case "acceptance":
 		return benchAcceptance(ctx, args[1:])
 	}

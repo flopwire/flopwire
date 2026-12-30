@@ -204,7 +204,7 @@ jobs:
           if [ "$FULL" = false ]; then
             test "$GO_TEST" = skipped
             test "$CHECKS" = skipped
-            echo "Docs-only PR; full suite runs in the merge queue."
+            echo "Docs-only PR, or a release in the merge queue; the full suite ran or runs elsewhere (scripts/ci-scope.py)."
             exit 0
           fi
           test "$FULL" = true

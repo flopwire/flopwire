@@ -3,6 +3,8 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
+import tempfile
 import textwrap
 import unittest
 
@@ -27,6 +29,50 @@ class ScopeTest(unittest.TestCase):
 
     def test_rename_from_code_requires_tests(self):
         self.assertFalse(scope.docs_only(["scripts/old.sh", "docs/new.md"]))
+
+    def test_release(self):
+        manifest = ".release-please-manifest.json"
+        self.assertTrue(scope.release_only([manifest, "CHANGELOG.md"]))
+        for paths in ([], ["CHANGELOG.md"], [manifest, "go.mod"], [manifest, "README.md"],
+                      [manifest, "plugins/x/CHANGELOG.md"]):
+            with self.subTest(paths=paths):
+                self.assertFalse(scope.release_only(paths))
+        self.assertFalse(scope.docs_only([manifest, "CHANGELOG.md"]))
+
+    def test_event_picks_the_rule(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-C", tmp, "-c", "user.name=t", "-c", "user.email=t@example.com", *args], text=True).strip()
+
+            def commit(*names):
+                for name in names:
+                    path = Path(tmp, name)
+                    path.parent.mkdir(exist_ok=True)
+                    path.write_text(path.read_text() + "x" if path.exists() else "x")
+                git("add", "-A")
+                git("commit", "-q", "-m", "c")
+                return git("rev-parse", "HEAD")
+
+            git("init", "-q")
+            start = commit("main.go")
+            release = commit(".release-please-manifest.json", "CHANGELOG.md")
+            prose = commit("docs/a.md")
+            for base, head, event, full in [
+                (start, release, "merge_group", "false"),
+                (start, release, "pull_request", "true"),
+                (release, prose, "merge_group", "true"),
+                (release, prose, "pull_request", "false"),
+                (start, prose, "merge_group", "true"),
+            ]:
+                with self.subTest(event=event, full=full):
+                    output = Path(tmp, "..", Path(tmp).name + ".out")
+                    try:
+                        subprocess.run([sys.executable, str(Path(__file__).with_name("ci-scope.py").resolve()), base, head, event],
+                                       cwd=tmp, env=dict(os.environ, GITHUB_OUTPUT=str(output)), check=True, capture_output=True)
+                        self.assertEqual(output.read_text(), f"full={full}\n")
+                    finally:
+                        output.unlink(missing_ok=True)
 
     def test_required_gate_outcomes(self):
         root = Path(__file__).resolve().parent.parent
