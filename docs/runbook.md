@@ -434,7 +434,9 @@ The server reconnects on its own.
 
 Migration 023 adds `messages_live_kind_ts_idx`, which bounds a search by kind
 and time. Building it blocks writes to `messages`. On a server with millions
-of messages, build it before the upgrade while the server runs:
+of messages, build it while the server runs, immediately before the upgrade.
+Download the new release first: v0.7.1 and earlier can use the index in a slow
+plan.
 
 ```sql
 SET statement_timeout = 0;
