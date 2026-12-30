@@ -3,6 +3,7 @@ package ingest
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -204,5 +205,133 @@ func TestCommitEvidenceWorkerHotFailureCannotPinHistory(t *testing.T) {
 	mutate()
 	if worked, err := w.step(e.ctx, false, &after); !worked || err == nil || after != first {
 		t.Fatalf("historical wrap worked=%v err=%v bookmark=%s", worked, err, after)
+	}
+}
+
+// A slow projection of a conversation that stays dirty waits, and other
+// conversations proceed. The durable retry_after cannot do this: every new
+// message clears it.
+func TestCommitEvidenceWorkerPacesSlowLiveConversation(t *testing.T) {
+	e := newEnv(t)
+	slow := workerCommit(t, e)
+	e.exec(`CREATE FUNCTION slow_live() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.conversation_id::text='` + slow + `' THEN PERFORM pg_sleep(0.3); END IF; RETURN NEW; END $$`)
+	e.exec(`CREATE TRIGGER slow_live BEFORE INSERT ON commit_evidence FOR EACH ROW EXECUTE FUNCTION slow_live()`)
+	w := &CommitEvidenceWorker{Pool: e.pool}
+	if worked, err := w.step(e.ctx, true, new(string)); !worked || err != nil {
+		t.Fatalf("first projection: worked=%v err=%v", worked, err)
+	}
+	e.exec(`INSERT INTO messages(id,conversation_id,source_id,ordinal,kind,ts,text,text_len,content_sha,source_generation,parser)
+		SELECT gen_random_uuid(),conversation_id,source_id,ordinal+1000,'user',ts,'next',4,content_sha,source_generation,parser
+		FROM messages WHERE conversation_id=$1 LIMIT 1`, slow)
+	if e.count(`SELECT count(*) FROM commit_evidence_dirty WHERE conversation_id=$1 AND retry_after IS NULL`, slow) != 1 {
+		t.Fatal("the new message did not make the conversation dirty")
+	}
+	for _, recent := range []bool{true, false} {
+		if worked, err := w.step(e.ctx, recent, new(string)); worked || err != nil {
+			t.Fatalf("paced conversation projected again (recent=%v): worked=%v err=%v", recent, worked, err)
+		}
+	}
+	other := workerCommit(t, e)
+	if worked, err := w.step(e.ctx, true, new(string)); !worked || err != nil {
+		t.Fatalf("other work: worked=%v err=%v", worked, err)
+	}
+	if e.count(`SELECT count(*) FROM commit_evidence WHERE conversation_id=$1`, other) != 1 {
+		t.Fatal("a paced conversation held up another")
+	}
+	// The wait ends and the pending change is projected.
+	p := w.paced[slow]
+	p.until = time.Now().Add(-time.Millisecond)
+	w.paced[slow] = p
+	if worked, err := w.step(e.ctx, true, new(string)); !worked || err != nil {
+		t.Fatalf("after the wait: worked=%v err=%v", worked, err)
+	}
+	if e.count(`SELECT count(*) FROM commit_evidence_dirty WHERE conversation_id=$1`, slow) != 0 {
+		t.Fatal("the pending change was not projected after the wait")
+	}
+	// A rewrite deletes the evidence. The next projection waits less, but
+	// still waits: rewrites can follow each other as fast as messages.
+	e.exec(`UPDATE messages SET text=text||' ' WHERE conversation_id=$1 AND kind='tool_result'`, slow)
+	if e.count(`SELECT count(*) FROM commit_evidence WHERE conversation_id=$1`, slow) != 0 {
+		t.Fatal("the rewrite kept the evidence")
+	}
+	if worked, err := w.step(e.ctx, true, new(string)); worked || err != nil {
+		t.Fatalf("lost evidence did not wait: worked=%v err=%v", worked, err)
+	}
+	p = w.paced[slow]
+	p.lost = time.Now().Add(-time.Millisecond)
+	w.paced[slow] = p
+	if ids, _ := w.waiting(time.Now()); len(ids) != 1 {
+		t.Fatalf("waiting=%v", ids)
+	}
+	if worked, err := w.step(e.ctx, true, new(string)); !worked || err != nil {
+		t.Fatalf("lost evidence: worked=%v err=%v", worked, err)
+	}
+	if e.count(`SELECT count(*) FROM commit_evidence WHERE conversation_id=$1`, slow) != 1 {
+		t.Fatal("lost evidence was not projected after the shorter wait")
+	}
+}
+
+// A conversation that needs longer than the base timeout completes on a
+// later attempt.
+func TestCommitEvidenceWorkerTimeoutGrows(t *testing.T) {
+	e := newEnv(t)
+	conv := workerCommit(t, e)
+	e.exec(`CREATE FUNCTION slow_once() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(0.6); RETURN NEW; END $$`)
+	e.exec(`CREATE TRIGGER slow_once BEFORE INSERT ON commit_evidence FOR EACH ROW EXECUTE FUNCTION slow_once()`)
+	w := &CommitEvidenceWorker{Pool: e.pool, Timeout: 400 * time.Millisecond}
+	if worked, err := w.step(e.ctx, true, new(string)); !worked || err == nil {
+		t.Fatalf("base timeout: worked=%v err=%v", worked, err)
+	}
+	p := w.paced[conv]
+	if p.timeouts != 1 || time.Until(p.until) < 5*time.Second {
+		t.Fatalf("pace after a timeout: %+v", p)
+	}
+	p.until = time.Now().Add(-time.Millisecond)
+	w.paced[conv] = p
+	e.exec(`UPDATE commit_evidence_dirty SET retry_after=NULL`)
+	if worked, err := w.step(e.ctx, true, new(string)); !worked || err != nil {
+		t.Fatalf("grown timeout: worked=%v err=%v", worked, err)
+	}
+	if e.count(`SELECT count(*) FROM commit_evidence WHERE conversation_id=$1`, conv) != 1 {
+		t.Fatal("evidence was not published")
+	}
+}
+
+func TestCommitEvidencePace(t *testing.T) {
+	now := time.Now()
+	w := &CommitEvidenceWorker{}
+	w.pace("a", now, evidencePaceFloor-1, true, nil)
+	if len(w.paced) != 0 {
+		t.Fatal("a fast projection waits")
+	}
+	for i, want := range []time.Duration{40 * time.Second, 80 * time.Second, 160 * time.Second} {
+		w.pace("a", now, 2*time.Second, false, context.DeadlineExceeded)
+		if got := w.paced["a"].until.Sub(now); got != want {
+			t.Fatalf("timeout %d waits %v, want %v", i+1, got, want)
+		}
+	}
+	for range 40 {
+		w.pace("a", now, 4*time.Second, false, context.DeadlineExceeded)
+	}
+	if p := w.paced["a"]; p.until.Sub(now) != evidencePaceMax || p.limit != 4*time.Second {
+		t.Fatalf("growth is not bounded: %+v", p)
+	}
+	// The limit that worked stays, through other errors and a long backlog.
+	w.pace("a", now, 3*time.Second, true, nil)
+	if p := w.paced["a"]; p.timeouts != 0 || p.limit != 4*time.Second || p.until.Sub(now) != time.Minute || p.lost.Sub(now) != 12*time.Second {
+		t.Fatalf("after a success: %+v", p)
+	}
+	w.pace("a", now, time.Millisecond, false, errors.New("moved"))
+	w.waiting(now.Add(24 * time.Hour))
+	if p := w.paced["a"]; p.limit != 4*time.Second || !p.evidence {
+		t.Fatalf("the limit was forgotten: %+v", p)
+	}
+	w.pace("a", now, 900*time.Millisecond, true, nil)
+	if p := w.paced["a"]; p.limit != 0 {
+		t.Fatalf("a fast run kept the raised limit: %+v", p)
+	}
+	w.waiting(now.Add(18*time.Second + evidencePaceMax + 1))
+	if len(w.paced) != 0 {
+		t.Fatal("an old pace is kept forever")
 	}
 }
