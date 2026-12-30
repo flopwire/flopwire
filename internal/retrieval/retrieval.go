@@ -208,9 +208,9 @@ func scanHit(row pgx.Row, extra ...any) (format.Hit, error) {
 // repoWhere adds f's repo condition: Repo as format.RepoMatch reads it
 // (a name is resolved first, resolveFilterRepo), a directory that is one
 // of RepoRoots or lies under one, or an upload placed in a checkout of
-// one of RepoRemotes or in one of RepoCheckouts. The upload is looked up from
-// the conversation: the planner charges a list of a repository's uploads to
-// every message (see sessionTree).
+// one of RepoRemotes or in one of RepoCheckouts. EXISTS is charged as one
+// lookup per conversation, even where Postgres hashes the uploads. IN is
+// charged as the whole list, again for every message (see sessionTree).
 func repoWhere(q *query, f format.Filters) {
 	var ors []string
 	if prefix, like := format.RepoMatch(f.Repo); prefix != "" {
