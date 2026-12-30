@@ -162,13 +162,35 @@ func (s *Store) Grep(ctx context.Context, gq format.GrepQuery, f format.Filters)
 			if err != nil {
 				return err
 			}
-			if choice == grepReadsRange {
-				candidateSQL = grepRangeCandidates(q, f, narrowedConversations, gq.Sort == format.SortOldest, maxCandidates)
-				candidateArgs = q.args
-				intersect = false
+			oldest := gq.Sort == format.SortOldest
+			// intersects reports whether it set the candidates.
+			intersects := func() (bool, error) {
+				startupStage = "planning text candidates"
+				re := plan.Re
+				if gq.Fixed {
+					re = nil
+				}
+				iq, err := grepIntersected(ctx, tx, q, re, oldest, deadline)
+				if err != nil || iq == nil {
+					return false, err
+				}
+				candidateSQL, candidateArgs = grepCandidates(iq, oldest), iq.args
+				return true, nil
+			}
+			chosen := false
+			if intersect == grepIntersectsFirst {
+				if chosen, err = intersects(); err != nil {
+					return err
+				}
 			}
 			streams := false
-			if choice == grepProbesMetadata && len(narrowedConversations) > 0 {
+			switch {
+			case chosen:
+			case choice == grepReadsRange:
+				candidateSQL = grepRangeCandidates(q, f, narrowedConversations, oldest, maxCandidates)
+				candidateArgs = q.args
+				chosen = true
+			case choice == grepProbesMetadata && len(narrowedConversations) > 0:
 				startupStage = "resolving filtered messages"
 				left = time.Until(deadline)
 				if left <= 0 {
@@ -185,32 +207,20 @@ func (s *Store) Grep(ctx context.Context, gq format.GrepQuery, f format.Filters)
 					if len(ids) == 0 {
 						return nil
 					}
-					candidateSQL = grepFilteredCandidates(q, ids, gq.Sort == format.SortOldest)
+					candidateSQL = grepFilteredCandidates(q, ids, oldest)
 					candidateArgs = q.args
-					intersect = false
-				} else {
-					streams = grepMetadataStreamEligible(plan.Re)
+					chosen = true
 				}
+				streams = !complete && grepMetadataStreamEligible(plan.Re)
 			}
-			if intersect {
-				startupStage = "planning text candidates"
-				re := plan.Re
-				if gq.Fixed {
-					re = nil
-				}
-				iq, err := grepIntersected(ctx, tx, q, re, gq.Sort == format.SortOldest, deadline)
-				if err != nil {
+			if !chosen && intersect == grepIntersectsLast {
+				if chosen, err = intersects(); err != nil {
 					return err
 				}
-				if iq != nil {
-					candidateSQL = grepCandidates(iq, gq.Sort == format.SortOldest)
-					candidateArgs = iq.args
-					streams = false
-				}
 			}
-			if streams {
+			if !chosen && streams {
 				metadataStream = true
-				candidateSQL, candidateArgs, err = grepMetadataStreamQuery(f, narrowedConversations, gq.Sort == format.SortOldest, maxCandidates)
+				candidateSQL, candidateArgs, err = grepMetadataStreamQuery(f, narrowedConversations, oldest, maxCandidates)
 				if err != nil {
 					return err
 				}

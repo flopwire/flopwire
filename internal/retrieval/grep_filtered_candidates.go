@@ -141,18 +141,39 @@ func grepSettings(ctx context.Context, tx pgx.Tx, f format.Filters) error {
 	return err
 }
 
-// grepIntersectionUseful reports a plan that reads messages from the text
-// index alone, although f's kinds and times drop at least half of them.
-func grepIntersectionUseful(p grepCandidatePlan, f format.Filters) bool {
+// grepTextAlone finds a plan that reads messages from the text index alone,
+// although f's kinds and times have an index and the filters drop at least
+// half of its messages. share is the part of the messages that the planner
+// expects to pass the filters, 0 for any other plan.
+func grepTextAlone(p grepCandidatePlan, f format.Filters) (share float64) {
 	if !grepRangeEligible(f) {
-		return false
+		return 0
 	}
 	if p.Node == "Bitmap Heap Scan" && p.Relation == "messages" && len(p.Plans) == 1 {
-		text, ok := grepGlobalTextRows(p.Plans[0])
-		return ok && 2*p.Rows <= text
+		if text, ok := grepGlobalTextRows(p.Plans[0]); ok && 2*p.Rows <= text {
+			return p.Rows / text
+		}
+		return 0
 	}
-	return slices.ContainsFunc(p.Plans, func(child grepCandidatePlan) bool { return grepIntersectionUseful(child, f) })
+	for _, child := range p.Plans {
+		if share = grepTextAlone(child, f); share > 0 {
+			return share
+		}
+	}
+	return 0
 }
+
+// When to try grepIntersected.
+type grepIntersect int
+
+const (
+	grepIntersectsNever grepIntersect = iota
+	// Few messages pass the filters: looking them up by id costs less than
+	// the two indexes, if they are as few as the planner expects.
+	grepIntersectsLast
+	// More pass than grepMetadataCap: listing them would take long and fail.
+	grepIntersectsFirst
+)
 
 // grepRangeEligible reports filters that messages_live_kind_ts_idx can
 // answer with a bounded read: its predicate, and a start time.
@@ -213,14 +234,27 @@ func grepChoiceFor(p grepCandidatePlan, f format.Filters) grepChoice {
 // snapshot. Other errors and caller cancellation remain errors.
 var grepPlanningBudget = 100 * time.Millisecond // a test raises it
 
-// grepPlanChoice reads the plan of q's candidates. useful is
-// grepIntersectionUseful of it.
-func grepPlanChoice(ctx context.Context, tx pgx.Tx, q *query, f format.Filters, oldest bool, deadline time.Time) (choice grepChoice, useful bool, err error) {
+// grepPlanChoice reads the plan of q's candidates.
+func grepPlanChoice(ctx context.Context, tx pgx.Tx, q *query, f format.Filters, oldest bool, deadline time.Time) (choice grepChoice, intersect grepIntersect, err error) {
 	plan, ok, err := grepPlan(ctx, tx, q, oldest, deadline)
 	if err != nil || !ok {
-		return grepKeepsPlan, false, err
+		return grepKeepsPlan, grepIntersectsNever, err
 	}
-	return chooseGrep(plan, f), grepIntersectionUseful(plan, f), nil
+	if share := grepTextAlone(plan, f); share > 0 {
+		if intersect, err = grepIntersectionOrder(ctx, tx, share); err != nil {
+			return grepKeepsPlan, grepIntersectsNever, err
+		}
+	}
+	return chooseGrep(plan, f), intersect, nil
+}
+
+func grepIntersectionOrder(ctx context.Context, tx pgx.Tx, share float64) (grepIntersect, error) {
+	var messages float64
+	err := tx.QueryRow(ctx, `SELECT reltuples FROM pg_class WHERE oid='messages'::regclass`).Scan(&messages)
+	if err == nil && share*messages > grepMetadataCap {
+		return grepIntersectsFirst, nil
+	}
+	return grepIntersectsLast, err
 }
 
 // grepIntersected is q with grepIntersection, and nil when the planner does

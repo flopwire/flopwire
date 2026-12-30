@@ -337,37 +337,46 @@ func (s *Store) startGrepWalk(ctx context.Context, w *grepWalk) error {
 		if planErr != nil {
 			return planErr
 		}
-		if choice == grepReadsRange {
-			candidateSQL = grepRangeCandidates(q, w.filters, narrowedConversations, oldest, 0)
-			candidateArgs = q.args
-			intersect = false
-		}
-		if choice == grepProbesMetadata && len(narrowedConversations) > 0 {
-			_, complete, metadataErr := grepMetadataCandidates(ctx, tx, w.filters, narrowedConversations)
-			if metadataErr != nil {
-				return metadataErr
-			}
-			if complete {
-				intersect, streams = false, false
-			}
-		} else {
-			streams = false
-		}
-		if intersect {
+		// intersects reports whether it set the candidates.
+		intersects := func() (bool, error) {
 			re := w.re
 			if w.query.Fixed {
 				re = nil
 			}
-			iq, planErr := grepIntersected(ctx, tx, q, re, oldest, deadline)
-			if planErr != nil {
-				return planErr
+			iq, err := grepIntersected(ctx, tx, q, re, oldest, deadline)
+			if err != nil || iq == nil {
+				return false, err
 			}
-			if iq != nil {
-				candidateSQL, candidateArgs = `SELECT m.id FROM `+iq.source()+` WHERE `+iq.sql()+order, iq.args
-				streams = false
+			candidateSQL, candidateArgs = `SELECT m.id FROM `+iq.source()+` WHERE `+iq.sql()+order, iq.args
+			return true, nil
+		}
+		chosen := false
+		if intersect == grepIntersectsFirst {
+			if chosen, err = intersects(); err != nil {
+				return err
 			}
 		}
-		if streams {
+		incomplete := false
+		switch {
+		case chosen:
+		case choice == grepReadsRange:
+			candidateSQL = grepRangeCandidates(q, w.filters, narrowedConversations, oldest, 0)
+			candidateArgs = q.args
+			chosen = true
+		case choice == grepProbesMetadata && len(narrowedConversations) > 0:
+			_, complete, metadataErr := grepMetadataCandidates(ctx, tx, w.filters, narrowedConversations)
+			if metadataErr != nil {
+				return metadataErr
+			}
+			incomplete = !complete
+			chosen = complete // few messages: the original query
+		}
+		if !chosen && intersect == grepIntersectsLast {
+			if chosen, err = intersects(); err != nil {
+				return err
+			}
+		}
+		if !chosen && incomplete && streams {
 			candidateSQL, candidateArgs, err = grepMetadataStreamQuery(w.filters, narrowedConversations, oldest, 0)
 			if err != nil {
 				return err

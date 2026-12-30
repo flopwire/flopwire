@@ -13,8 +13,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-func TestGrepIntersectionUseful(t *testing.T) {
-	text := grepCandidatePlan{Node: "Bitmap Index Scan", Index: "messages_text_trgm_idx", Rows: 696}
+func TestGrepTextAlone(t *testing.T) {
+	text := grepCandidatePlan{Node: "Bitmap Index Scan", Index: "messages_text_trgm_idx", Rows: 700}
 	span := grepCandidatePlan{Node: "Bitmap Index Scan", Index: "messages_live_kind_ts_idx", Rows: 8000}
 	heap := func(rows float64, child grepCandidatePlan) grepCandidatePlan {
 		return grepCandidatePlan{Node: "Limit", Plans: []grepCandidatePlan{{Node: "Bitmap Heap Scan", Relation: "messages", Rows: rows, Plans: []grepCandidatePlan{child}}}}
@@ -24,18 +24,41 @@ func TestGrepIntersectionUseful(t *testing.T) {
 		name string
 		plan grepCandidatePlan
 		f    format.Filters
-		want bool
+		want float64
 	}{
-		{"text index alone", heap(50, text), since, true},
-		{"alternatives", heap(50, grepCandidatePlan{Node: "BitmapOr", Rows: 696, Plans: []grepCandidatePlan{text, text}}), since, true},
-		{"the range holds most matches", heap(600, text), since, false},
-		{"already intersected", heap(50, grepCandidatePlan{Node: "BitmapAnd", Plans: []grepCandidatePlan{text, span}}), since, false},
-		{"no start time", heap(50, text), format.Filters{Kinds: []string{"user"}}, false},
-		{"superseded rows are not indexed", heap(50, text), format.Filters{Since: since.Since, IncludeSuperseded: true}, false},
+		{"text index alone", heap(70, text), since, 0.1},
+		{"alternatives", heap(70, grepCandidatePlan{Node: "BitmapOr", Rows: 700, Plans: []grepCandidatePlan{text, text}}), since, 0.1},
+		{"the range holds most matches", heap(600, text), since, 0},
+		{"already intersected", heap(70, grepCandidatePlan{Node: "BitmapAnd", Plans: []grepCandidatePlan{text, span}}), since, 0},
+		{"no start time", heap(70, text), format.Filters{Kinds: []string{"user"}}, 0},
+		{"superseded rows are not indexed", heap(70, text), format.Filters{Since: since.Since, IncludeSuperseded: true}, 0},
 	} {
-		if got := grepIntersectionUseful(tc.plan, tc.f); got != tc.want {
+		if got := grepTextAlone(tc.plan, tc.f); got != tc.want {
 			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// Many messages pass the filters: grep intersects at once. Few do: it looks
+// them up by id first.
+func TestGrepIntersectionOrder(t *testing.T) {
+	s, _ := perfCorpus(t, 1, 1)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		messages int
+		want     grepIntersect
+	}{{100000, grepIntersectsLast}, {1000000, grepIntersectsFirst}} {
+		tx, err := s.Pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE pg_class SET reltuples=$1 WHERE oid='messages'::regclass`, tc.messages); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := grepIntersectionOrder(ctx, tx, 0.1); err != nil || got != tc.want {
+			t.Errorf("%d messages: order %v, want %v (%v)", tc.messages, got, tc.want, err)
+		}
+		tx.Rollback(ctx)
 	}
 }
 
