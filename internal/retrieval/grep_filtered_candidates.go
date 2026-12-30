@@ -228,12 +228,19 @@ func grepMetadataCandidates(ctx context.Context, tx pgx.Tx, f format.Filters, co
 		return nil, false, err
 	}
 	q.inConversations(conversations)
+	// As in boundedSettings: this read stops at a limit too.
+	if _, err := tx.Exec(ctx, `SET LOCAL enable_seqscan=off`); err != nil {
+		return nil, false, err
+	}
 	rows, err := tx.Query(ctx, grepMetadataQuery(q), q.args...)
 	if err != nil {
 		return nil, false, err
 	}
 	ids, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
 	if err != nil {
+		return nil, false, err
+	}
+	if _, err := tx.Exec(ctx, `SET LOCAL enable_seqscan TO DEFAULT`); err != nil {
 		return nil, false, err
 	}
 	if len(ids) > grepMetadataCap {

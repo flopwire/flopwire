@@ -787,11 +787,16 @@ const boundedWorkMem = "32MB"
 // bitmaps through /dev/shm, 64MB in a container by default, and a probe stops
 // too early to gain from workers. Ranking and grep read every match, gain
 // from workers, and keep the server's settings.
+//
+// A probe stops at a limit, so the planner may expect a scan of the whole
+// table to meet enough matches early. Messages lie in the table by age: a scan
+// from its start reads all older ones before the first match of a recent
+// range. The indexes start inside the range.
 func boundedSettings(ctx context.Context, tx pgx.Tx, f format.Filters) error {
 	if !searchBounded(f) {
 		return nil
 	}
-	_, err := tx.Exec(ctx, `SELECT set_config('max_parallel_workers_per_gather','0',true),
+	_, err := tx.Exec(ctx, `SELECT set_config('enable_seqscan','off',true),set_config('max_parallel_workers_per_gather','0',true),
 		set_config('work_mem',CASE WHEN pg_size_bytes(current_setting('work_mem'))<pg_size_bytes($1) THEN $1 ELSE current_setting('work_mem') END,true)`, boundedWorkMem)
 	return err
 }

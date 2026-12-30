@@ -642,3 +642,56 @@ func (tr *messagesTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data 
 	return ctx
 }
 func (*messagesTrace) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// A probe stops at its limit. The planner must not count on that to scan the
+// table from its oldest message for matches in a recent range.
+func TestBoundedProbesSkipOldMessages(t *testing.T) {
+	s, _ := perfCorpus(t, 400, 50)
+	ctx := context.Background()
+	f := format.Filters{Since: time.Date(2026, 9, 1, 4, 0, 0, 0, time.UTC)} // of 6h40m
+	plan := func(tx pgx.Tx) string {
+		q := &query{}
+		searchConditions(q, format.SearchMatch{Words: []string{"session"}})
+		if err := searchFilters(q, f, nil); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := tx.Query(ctx, `EXPLAIN SELECT count(*) FROM (SELECT m.id FROM `+q.source()+` WHERE `+q.sql()+` LIMIT 5) matches`, q.args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(lines, "\n")
+	}
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	const scan = "Seq Scan on messages"
+	if p := plan(tx); !strings.Contains(p, scan) {
+		t.Fatalf("the corpus does not tempt the planner:\n%s", p)
+	}
+	if err := boundedSettings(ctx, tx, f); err != nil {
+		t.Fatal(err)
+	}
+	if p := plan(tx); strings.Contains(p, scan) {
+		t.Fatalf("a bounded probe scans the table:\n%s", p)
+	}
+	// The metadata read of grep has a limit as well, and leaves the setting as
+	// it was for the queries after it.
+	tx2, err := s.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx2.Rollback(ctx)
+	if _, _, err := grepMetadataCandidates(ctx, tx2, f, []string{sessionAt(t, s.Pool, 400)}); err != nil {
+		t.Fatal(err)
+	}
+	var on string
+	if err := tx2.QueryRow(ctx, `SHOW enable_seqscan`).Scan(&on); err != nil || on != "on" {
+		t.Fatalf("enable_seqscan=%s err=%v", on, err)
+	}
+}
