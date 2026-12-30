@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.1](https://github.com/flopwire/flopwire/compare/v0.8.0...v0.8.1) (2026-12-30)
+
+
+### Performance Improvements
+
+* **search:** bound grep's text checks by its start time ([#526](https://github.com/flopwire/flopwire/issues/526)) ([e8a78b4](https://github.com/flopwire/flopwire/commit/e8a78b44efa7ac5f85a6939ac6ef0bb1a000aaa1))
+
 ## [0.8.0](https://github.com/flopwire/flopwire/compare/v0.7.1...v0.8.0) (2026-12-30)
 
 
