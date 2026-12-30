@@ -103,7 +103,8 @@ func spent(ctx context.Context, b time.Duration, err error) error {
 type query struct {
 	conds []string
 	args  []any
-	// bounded says that conds limit messages by start time or conversation.
+	// bounded says that conds limit messages by start time, kind or
+	// conversation.
 	bounded bool
 }
 
@@ -163,9 +164,9 @@ const messagesFirst = `messages m
 	JOIN LATERAL (SELECT * FROM users WHERE id=c.user_id OFFSET 0) u ON true LEFT JOIN sources s ON s.id=m.source_id
 	LEFT JOIN sources rs ON rs.id=c.source_id`
 
-// source is what q selects candidate messages from. A start time or a list of
-// conversations bounds the messages themselves, so they are read first.
-// Without either, a filter on conversations may be the only bound, and the
+// source is what q selects candidate messages from. A start time, kinds or a
+// list of conversations bound the messages themselves, so they are read first.
+// Without any, a filter on conversations may be the only bound, and the
 // planner stays free to start from them.
 func (q *query) source() string {
 	if q.bounded {
@@ -384,7 +385,7 @@ func hitFilters(q *query, f format.Filters) error {
 			q.where("m." + searchedKinds)
 		}
 	}
-	q.bounded = q.bounded || !f.Since.IsZero()
+	q.bounded = q.bounded || !f.Since.IsZero() || len(f.Kinds) > 0
 	if len(f.Kinds) == 1 && f.Kinds[0] == "tool_call" {
 		// A constant lets generic prepared plans prove the partial trigram
 		// index predicate. Keep the shared filters (including kind) intact.

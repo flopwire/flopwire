@@ -546,8 +546,18 @@ func TestMissingStatisticsReadRangeOnce(t *testing.T) {
 	traced := &Store{Pool: pool, GrepContinuations: NewGrepContinuations(pool)}
 	defer traced.GrepContinuations.Close()
 	f := format.Filters{Agent: "codex", Kinds: []string{"tool_result"}, Since: time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC), Owner: "test-owner"}
+	kindOnly := f
+	kindOnly.Since = time.Time{}
 	const want = 20 * 15 // the codex conversations' tool results
 	for name, run := range map[string]func() (int, error){
+		"grep, no start time": func() (int, error) {
+			page, err := traced.Grep(ctx, format.GrepQuery{Pattern: "of session", Fixed: true, Limit: 500}, kindOnly)
+			return page.Total, err
+		},
+		"search, no start time": func() (int, error) {
+			page, err := traced.Search(ctx, format.SearchQuery{Query: "session", Limit: 100}, kindOnly)
+			return 3 * len(page.Hits), err
+		},
 		"grep": func() (int, error) {
 			page, err := traced.Grep(ctx, format.GrepQuery{Pattern: "of session", Fixed: true, Limit: 500}, f)
 			return page.Total, err
@@ -579,36 +589,39 @@ func TestMissingStatisticsReadRangeOnce(t *testing.T) {
 			if err := json.Unmarshal(raw, &plans); err != nil {
 				t.Fatal(err)
 			}
-			if n := plans[0].Plan.rangeLoops(); n > 1 {
-				t.Errorf("%s read the range %v times:\n%s", name, n, st.sql)
+			if n := plans[0].Plan.scans(); n > 1 {
+				t.Errorf("%s read messages %v times:\n%s", name, n, st.sql)
 			} else if n == 1 {
 				read++
 			}
 		}
 		if read == 0 {
-			t.Errorf("%s: none of %d statements read the range", name, len(tr.statements))
+			t.Errorf("%s: none of %d statements scanned messages", name, len(tr.statements))
 		}
 	}
 }
 
 type loopPlan struct {
-	Index string  `json:"Index Name"`
-	Loops float64 `json:"Actual Loops"`
-	Plans []loopPlan
+	Relation string  `json:"Relation Name"`
+	Index    string  `json:"Index Name"`
+	Loops    float64 `json:"Actual Loops"`
+	Plans    []loopPlan
 }
 
-func (p loopPlan) rangeLoops() float64 {
+// scans is how often the plan ran a scan of messages that is not a lookup by
+// id.
+func (p loopPlan) scans() float64 {
 	n := 0.0
-	if p.Index == "messages_live_kind_ts_idx" {
+	if p.Relation == "messages" && p.Index != "messages_pkey" {
 		n = p.Loops
 	}
 	for _, child := range p.Plans {
-		n = max(n, child.rangeLoops())
+		n = max(n, child.scans())
 	}
 	return n
 }
 
-// messagesTrace keeps the statements that select messages by start time.
+// messagesTrace keeps the statements that select messages by kind.
 type messagesTrace struct {
 	mu         sync.Mutex
 	statements []tracedStatement
@@ -622,12 +635,9 @@ type tracedStatement struct {
 func (tr *messagesTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
-	sql := data.SQL
-	if _, query, ok := strings.Cut(sql, " CURSOR FOR "); ok {
-		sql = query
-	}
-	if strings.HasPrefix(sql, "SELECT") && strings.Contains(sql, "m.ts>=") {
-		tr.statements = append(tr.statements, tracedStatement{sql, data.Args})
+	// A cursor stays a cursor: Postgres plans it for its first rows.
+	if (strings.HasPrefix(data.SQL, "SELECT") || strings.HasPrefix(data.SQL, "DECLARE")) && strings.Contains(data.SQL, "m.kind=") {
+		tr.statements = append(tr.statements, tracedStatement{data.SQL, data.Args})
 	}
 	return ctx
 }

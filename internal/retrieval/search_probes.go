@@ -37,14 +37,14 @@ type searchTerms struct {
 func searchBounded(f format.Filters) bool { return !f.Since.IsZero() || f.Session != "" }
 
 // searchConversations resolves the conversations that f selects by anything
-// but time, as grep does, for a search with a start time: its queries read
-// messages first (query.source), and the ids let them read only those
+// but time, as grep does, for a search with a start time or kinds: its queries
+// read messages first (query.source), and the ids let them read only those
 // conversations' messages. nil means that f selects none, or more than
 // grepConvCap; an empty list means that none pass.
 func (s *Store) searchConversations(ctx context.Context, deadline time.Time, f format.Filters) (ids []string, err error) {
 	selected := f
 	selected.Since = time.Time{}
-	if f.Since.IsZero() || !grepNarrows(selected) {
+	if f.Since.IsZero() && len(f.Kinds) == 0 || !grepNarrows(selected) {
 		return nil, nil
 	}
 	err = s.read(ctx, time.Until(deadline), func(tx pgx.Tx) error {

@@ -497,7 +497,7 @@ func (s *Store) authorizeGrepPage(ctx context.Context, w *grepWalk, seq int) (*f
 		args := append(q.args, ids, hashes)
 		idArg := "$" + strconv.Itoa(len(q.args)+1)
 		hashArg := "$" + strconv.Itoa(len(q.args)+2)
-		rows, err := tx.Query(ctx, `SELECT `+hitCols+`,m.text FROM unnest(`+idArg+`::uuid[],`+hashArg+`::bytea[]) WITH ORDINALITY page(id,hash,n) JOIN `+from+` ON m.id=page.id WHERE `+q.sql()+` AND octet_length(m.text)<=`+strconv.Itoa(grepContinuationBody)+` AND sha256(convert_to(m.text,'UTF8'))=page.hash ORDER BY page.n`, args...)
+		rows, err := tx.Query(ctx, `SELECT `+hitCols+`,m.text FROM unnest(`+idArg+`::uuid[],`+hashArg+`::bytea[]) WITH ORDINALITY page(id,hash,n) JOIN LATERAL (SELECT * FROM messages WHERE id=page.id OFFSET 0) m ON true`+strings.TrimPrefix(messagesFirst, "messages m")+` WHERE `+q.sql()+` AND octet_length(m.text)<=`+strconv.Itoa(grepContinuationBody)+` AND sha256(convert_to(m.text,'UTF8'))=page.hash ORDER BY page.n`, args...)
 		if err != nil {
 			return err
 		}

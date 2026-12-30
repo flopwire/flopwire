@@ -250,7 +250,7 @@ func grepMetadataCandidates(ctx context.Context, tx pgx.Tx, f format.Filters, co
 func grepFilteredCandidates(q *query, ids []uuid.UUID, oldest bool) string {
 	probes := `unnest(` + q.arg(ids) + `::uuid[]) eligible(id)
  JOIN LATERAL (SELECT * FROM messages WHERE id=eligible.id OFFSET 0) m ON true`
-	filteredFrom := probes + strings.TrimPrefix(from, "messages m")
+	filteredFrom := probes + strings.TrimPrefix(messagesFirst, "messages m")
 	order := ` ORDER BY m.ts DESC NULLS LAST, m.id LIMIT `
 	if oldest {
 		order = ` ORDER BY ` + oldestFirst + ` LIMIT `

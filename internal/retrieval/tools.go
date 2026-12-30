@@ -647,7 +647,7 @@ func (s *Store) rank(ctx context.Context, b time.Duration, match format.SearchMa
 		// Only the page's rows load their text and attribution: a common word
 		// matches far more messages than a page holds.
 		rows, err := tx.Query(ctx, `SELECT `+hitCols+`,ranked.score,m.content_sha,left(m.text,65536)
-			FROM `+from+` JOIN (SELECT m.id,ts_rank_cd(m.tsv,websearch_to_tsquery('simple',`+tsq+`))
+			FROM `+messagesFirst+` JOIN (SELECT m.id,ts_rank_cd(m.tsv,websearch_to_tsquery('simple',`+tsq+`))
 			* CASE WHEN m.kind IN ('user','assistant','agent_message') THEN `+strconv.FormatFloat(conversationBoost, 'f', -1, 64)+` ELSE 1 END AS score
 			FROM `+q.source()+` WHERE `+q.sql()+order+strconv.Itoa(window+1)+`) ranked ON ranked.id=m.id`+order+strconv.Itoa(window+1), q.args...)
 		if err != nil {
