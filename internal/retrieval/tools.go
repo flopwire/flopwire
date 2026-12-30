@@ -660,11 +660,12 @@ func (s *Store) hitSessions(ctx context.Context, hits []format.Hit) ([]format.Co
 // conversation turn outranks a log dump that matches as well.
 const conversationBoost = 1.5
 
-// searchRankCap is how many matches a search by relevance ranks, the newest,
-// as in the local index. Ranking a message loads its word vector, which mostly
-// lies outside the table, one read each, and a common word can match hundreds
-// of thousands in two weeks. Tests lower it.
-var searchRankCap = 20000
+// searchRankCap is how many matches a search by relevance ranks, the newest.
+// Ranking a message loads its word vector, which mostly lies outside the
+// table: one read each, up to 1 ms from disk, and a common word can match
+// hundreds of thousands in two weeks. The local index, which ranks without
+// such reads, allows more. Tests lower it.
+var searchRankCap = 5000
 
 // rankSettings prepares the transaction for ranking, as boundedSettings does
 // for the probes, with the memory grep takes: a bitmap that forgets rows loads

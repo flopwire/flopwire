@@ -231,8 +231,8 @@ full session id, then:
   `agent_message`) rank above tool calls and output that match as well.
   `--sort newest` or `oldest` orders by time instead. Hits use grep's
   session headers.
-- When more than 20,000 messages match, ranking covers the newest 20,000 and
-  a note says so. An older message that would rank higher is left out. Add
+- When more than 5,000 messages match on the server (20,000 locally),
+  ranking covers the newest ones up to that number and a note says so. An older message that would rank higher is left out. Add
   terms or filters to reach it. `--sort newest` and `oldest` have no such
   limit.
 - A quoted phrase must appear as written.
