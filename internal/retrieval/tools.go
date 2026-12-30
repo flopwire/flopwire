@@ -878,7 +878,7 @@ func (s *Store) conversations(ctx context.Context, ids []string) (map[string]for
 	if len(ids) == 0 {
 		return out, nil
 	}
-	rows, err := s.db().Query(ctx, `SELECT `+convCols+` FROM `+convFrom+` WHERE c.id::text=ANY($1)`, ids)
+	rows, err := s.db().Query(ctx, `SELECT `+convCols+` FROM `+convFrom+` WHERE c.id=ANY($1::uuid[])`, ids)
 	if err != nil {
 		return nil, err
 	}
