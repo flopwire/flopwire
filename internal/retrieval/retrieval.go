@@ -777,7 +777,7 @@ func readSettings(ctx context.Context, tx pgx.Tx, d time.Duration) error {
 }
 
 // boundedWorkMem is the least work_mem of the probes of a search that a start
-// time or a session bounds.
+// time, a session or a list of conversations bounds.
 const boundedWorkMem = "32MB"
 
 // boundedSettings prepares the transaction for the probes of a search whose
@@ -792,8 +792,8 @@ const boundedWorkMem = "32MB"
 // table to meet enough matches early. Messages lie in the table by age: a scan
 // from its start reads all older ones before the first match of a recent
 // range. The indexes start inside the range.
-func boundedSettings(ctx context.Context, tx pgx.Tx, f format.Filters) error {
-	if !searchBounded(f) {
+func boundedSettings(ctx context.Context, tx pgx.Tx, f format.Filters, conversations []string) error {
+	if !searchBounded(f) && conversations == nil {
 		return nil
 	}
 	_, err := tx.Exec(ctx, `SELECT set_config('enable_seqscan','off',true),set_config('max_parallel_workers_per_gather','0',true),

@@ -186,7 +186,7 @@ func (s *Store) searchProbe(deadline time.Time, f format.Filters, conversations 
 	tried := false
 	return func(ctx context.Context, m format.SearchMatch, limit int) (n int, err error) {
 		err = s.read(ctx, time.Until(deadline), func(tx pgx.Tx) error {
-			if err := boundedSettings(ctx, tx, f); err != nil {
+			if err := boundedSettings(ctx, tx, f, conversations); err != nil {
 				return err
 			}
 			switch {

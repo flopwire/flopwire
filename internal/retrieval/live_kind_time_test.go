@@ -648,11 +648,10 @@ func (*messagesTrace) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEn
 func TestBoundedProbesSkipOldMessages(t *testing.T) {
 	s, _ := perfCorpus(t, 400, 50)
 	ctx := context.Background()
-	f := format.Filters{Since: time.Date(2026, 9, 1, 4, 0, 0, 0, time.UTC)} // of 6h40m
-	plan := func(tx pgx.Tx) string {
+	plan := func(tx pgx.Tx, f format.Filters, conversations []string) string {
 		q := &query{}
 		searchConditions(q, format.SearchMatch{Words: []string{"session"}})
-		if err := searchFilters(q, f, nil); err != nil {
+		if err := searchFilters(q, f, conversations); err != nil {
 			t.Fatal(err)
 		}
 		rows, err := tx.Query(ctx, `EXPLAIN SELECT count(*) FROM (SELECT m.id FROM `+q.source()+` WHERE `+q.sql()+` LIMIT 5) matches`, q.args...)
@@ -665,20 +664,33 @@ func TestBoundedProbesSkipOldMessages(t *testing.T) {
 		}
 		return strings.Join(lines, "\n")
 	}
-	tx, err := s.Pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback(ctx)
 	const scan = "Seq Scan on messages"
-	if p := plan(tx); !strings.Contains(p, scan) {
-		t.Fatalf("the corpus does not tempt the planner:\n%s", p)
+	var recent []string
+	for i := 341; i <= 400; i++ {
+		recent = append(recent, sessionAt(t, s.Pool, i))
 	}
-	if err := boundedSettings(ctx, tx, f); err != nil {
-		t.Fatal(err)
-	}
-	if p := plan(tx); strings.Contains(p, scan) {
-		t.Fatalf("a bounded probe scans the table:\n%s", p)
+	for name, tc := range map[string]struct {
+		f             format.Filters
+		conversations []string
+	}{
+		"start time":             {f: format.Filters{Since: time.Date(2026, 9, 1, 4, 0, 0, 0, time.UTC)}}, // of 6h40m
+		"kind and conversations": {f: format.Filters{Kinds: []string{"user"}}, conversations: recent},
+	} {
+		tx, err := s.Pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// At this size a list of conversations already keeps to its index.
+		if p := plan(tx, tc.f, tc.conversations); tc.conversations == nil && !strings.Contains(p, scan) {
+			t.Errorf("%s: the corpus does not tempt the planner:\n%s", name, p)
+		}
+		if err := boundedSettings(ctx, tx, tc.f, tc.conversations); err != nil {
+			t.Fatal(err)
+		}
+		if p := plan(tx, tc.f, tc.conversations); strings.Contains(p, scan) {
+			t.Errorf("%s: a bounded probe scans the table:\n%s", name, p)
+		}
+		tx.Rollback(ctx)
 	}
 	// The metadata read of grep has a limit as well, and leaves the setting as
 	// it was for the queries after it.
@@ -687,7 +699,7 @@ func TestBoundedProbesSkipOldMessages(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx2.Rollback(ctx)
-	if _, _, err := grepMetadataCandidates(ctx, tx2, f, []string{sessionAt(t, s.Pool, 400)}); err != nil {
+	if _, _, err := grepMetadataCandidates(ctx, tx2, format.Filters{Kinds: []string{"user"}}, recent); err != nil {
 		t.Fatal(err)
 	}
 	var on string
