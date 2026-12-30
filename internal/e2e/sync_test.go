@@ -200,7 +200,7 @@ func TestTwoDeviceSync(t *testing.T) {
 			t.Fatalf("context from device 2: %v %s", err, out)
 		}
 		// Ranked search too, and the other direction.
-		out, err = d1.cli("search", "--server", "--json", "codex growth session", h.nonce)
+		out, err = d1.cli("search", "--server", "--json", "--since", "all", "codex growth session", h.nonce)
 		if err != nil {
 			t.Fatal(err)
 		}

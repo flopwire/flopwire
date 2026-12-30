@@ -32,7 +32,7 @@ func TestCASSRecoveryRetrieval(t *testing.T) {
 	if err := s.queue.Drain(ctx); err != nil {
 		t.Fatal(err)
 	}
-	page, err := s.client.Search(ctx, format.SearchQuery{Query: "recovery unique needle"}, format.Filters{})
+	page, err := s.client.Search(ctx, format.SearchQuery{Query: "recovery unique needle"}, format.Filters{Since: format.AllHistory})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +61,7 @@ func TestCASSRecoveryRetrieval(t *testing.T) {
 	if rec.Message == nil || rec.Message.Text != "recovery unique needle" {
 		t.Fatal("raw failed to return normalized recovery evidence")
 	}
-	grep, err := s.client.Grep(ctx, format.GrepQuery{Pattern: "unique needle", Fixed: true}, format.Filters{})
+	grep, err := s.client.Grep(ctx, format.GrepQuery{Pattern: "unique needle", Fixed: true}, format.Filters{Since: format.AllHistory})
 	if err != nil {
 		t.Fatal(err)
 	}

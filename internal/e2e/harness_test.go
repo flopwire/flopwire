@@ -721,9 +721,10 @@ func (d *device) localConversationExtra(agent transcript.Agent, session string) 
 
 // ---- server ----
 
-// serverFind runs `flopwire grep --server --json -F` as the device.
+// serverFind runs `flopwire grep --server --json -F` over all history as the
+// device: fixture messages are older than the default window.
 func (d *device) serverFind(needle string, extra ...string) ([]format.Hit, error) {
-	args := append([]string{"grep", "--server", "--json", "-F"}, extra...)
+	args := append([]string{"grep", "--server", "--json", "-F", "--since", "all"}, extra...)
 	out, err := d.cli(append(args, needle)...)
 	if err != nil {
 		return nil, err

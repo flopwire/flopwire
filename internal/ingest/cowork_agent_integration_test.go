@@ -404,7 +404,7 @@ func (e *chainEnv) familyRaw(t *testing.T, d *chainDevice, deviceID string) {
 
 func chainHits(d *chainDevice, text string) (*format.Page, error) {
 	c := client.HTTP{Server: d.client.Server, Token: d.client.Token, Client: d.client.HTTP}
-	return c.Grep(context.Background(), format.GrepQuery{Pattern: text, Fixed: true}, format.Filters{})
+	return c.Grep(context.Background(), format.GrepQuery{Pattern: text, Fixed: true}, format.Filters{Since: format.AllHistory})
 }
 
 func chainRequireRawHeld(t *testing.T, c client.HTTP, source string, gen, size int64) {

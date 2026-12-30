@@ -1071,9 +1071,9 @@ Output   -o matched text only  -l sessions  -c counts  -A/-B/-C N context  -m N 
          --limit N (20)  --offset N  --sort newest|oldest|relevance  --no-heading  --json
          (--text: the default)  --timeout 30s (max 60s)  --max-bytes N (whole hits)
 Filters  --agent claude,codex,devin,opencode,antigravity  --repo .|PATH|NAME|GLOB
-         --branch NAME|GLOB  --since 7d  --until T  --kind K,..  --exclude-kind K,..  --tool Bash
-         --session SESSION|self  --exclude-subagents  --exclude-live  --include-superseded
-         --include-branches  --include-self  --device D  --user U
+         --branch NAME|GLOB  --since 7d|all (shared default: 14d)  --until T  --kind K,..
+         --exclude-kind K,..  --tool T  --session SESSION|self  --exclude-subagents  --exclude-live
+         --include-superseded  --include-branches  --include-self  --device D  --user U
 Source   shared after enrollment, local before; --local / --server; --index PATH
 Kinds    user assistant tool_call tool_result thinking system agent_message injected (hidden
          unless --kind names it). Times are UTC: 7d, 24h, 2026-09-23, '2026-09-23 10:00Z'.
@@ -1098,6 +1098,7 @@ Filters  --agent  --repo .|PATH|NAME|GLOB  --branch NAME|GLOB  --since  --until 
          --exclude-kind  --tool  --session SESSION|self  --exclude-subagents  --exclude-live
          --include-superseded  --include-branches  --include-self  --device  --user
 Times    --since/--until take 7d, 24h, 2026-09-23, '2026-09-23 10:00Z' or RFC 3339 (UTC)
+Dates    shared server default: the last 14 days; --since all covers every date
 Source   shared after enrollment, local before; --local / --server; --index PATH
 `,
 	"sessions": `flopwire sessions — list sessions, newest activity first, as JSON (--text: readable)

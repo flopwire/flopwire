@@ -94,7 +94,7 @@ func (h *harness) checkAntigravitySync(t *testing.T, origin, reader *device, f a
 	h.checkRaw(t, origin, f.path)
 	checkRow(f.prompt, "user")
 
-	out, err := reader.cli("search", "--server", "--json", "--agent", "antigravity", "--device", origin.name, f.continuation)
+	out, err := reader.cli("search", "--server", "--json", "--since", "all", "--agent", "antigravity", "--device", origin.name, f.continuation)
 	if err != nil {
 		t.Fatal(err)
 	}

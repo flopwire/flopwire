@@ -50,6 +50,7 @@ func TestServerDigestsBranchesSortOutlineLive(t *testing.T) {
 	// Sort orders, -o, -U, and the grouped layout's session info.
 	grep := func(q format.GrepQuery, f format.Filters) *format.Page {
 		t.Helper()
+		f.Since = format.AllHistory // the fixtures are older than the default window
 		p, err := c.Grep(ctx, q, f)
 		if err != nil {
 			t.Fatal(err)
@@ -81,7 +82,7 @@ func TestServerDigestsBranchesSortOutlineLive(t *testing.T) {
 	if len(ml.Hits) != 1 || len(ml.Hits[0].Lines) != 2 {
 		t.Fatalf("-U: %+v", ml.Hits)
 	}
-	if p, err := c.Search(ctx, format.SearchQuery{Query: "retry", Limit: 2}, format.Filters{Sort: format.SortNewest}); err != nil || len(p.Hits) != 2 ||
+	if p, err := c.Search(ctx, format.SearchQuery{Query: "retry", Limit: 2}, format.Filters{Sort: format.SortNewest, Since: format.AllHistory}); err != nil || len(p.Hits) != 2 ||
 		p.Hits[0].TS.Before(*p.Hits[1].TS) {
 		t.Fatalf("search newest: %v %+v", err, p)
 	}

@@ -87,14 +87,14 @@ func TestCorpusRetrieval(t *testing.T) {
 	measure("search", 5*len(searches), func() (int, error) {
 		q := searches[i%len(searches)]
 		i++
-		p, err := s.client.Search(ctx, format.SearchQuery{Query: q}, format.Filters{})
+		p, err := s.client.Search(ctx, format.SearchQuery{Query: q}, format.Filters{Since: format.AllHistory})
 		return len(p.Hits), err
 	})
 	i = 0
 	measure("find", 5*len(finds), func() (int, error) {
 		f := finds[i%len(finds)]
 		i++
-		p, err := s.client.Grep(ctx, format.GrepQuery{Pattern: f.p, Fixed: !f.regex}, format.Filters{})
+		p, err := s.client.Grep(ctx, format.GrepQuery{Pattern: f.p, Fixed: !f.regex}, format.Filters{Since: format.AllHistory})
 		return len(p.Hits), err
 	})
 	i = 0
@@ -104,7 +104,7 @@ func TestCorpusRetrieval(t *testing.T) {
 		p, err := s.client.Grep(ctx, format.GrepQuery{Pattern: f.p, Fixed: !f.regex}, format.Filters{Agent: "codex", Kinds: []string{"tool_result"}, Since: time.Now().Add(-72 * time.Hour)})
 		return len(p.Hits), err
 	})
-	page, _ := s.client.Search(ctx, format.SearchQuery{Query: "error", Limit: 50}, format.Filters{})
+	page, _ := s.client.Search(ctx, format.SearchQuery{Query: "error", Limit: 50}, format.Filters{Since: format.AllHistory})
 	hits := page.Hits
 	i = 0
 	measure("read ±5", len(hits), func() (int, error) {

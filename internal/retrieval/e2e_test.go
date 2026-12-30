@@ -192,6 +192,9 @@ func texts(hits []format.Hit) string {
 // find runs grep through the client and returns its hits.
 func find(t *testing.T, c client.HTTP, pattern string, regex, cs bool, f format.Filters) ([]format.Hit, error) {
 	t.Helper()
+	if f.Since.IsZero() && f.Until.IsZero() {
+		f.Since = format.AllHistory // the fixtures are older than the default window
+	}
 	p, err := c.Grep(context.Background(), format.GrepQuery{Pattern: pattern, Fixed: !regex, CaseSensitive: cs}, f)
 	if err != nil {
 		return nil, err
@@ -215,7 +218,7 @@ func TestRetrievalEndToEnd(t *testing.T) {
 	c := s.client
 
 	// Ranked search: hits with snippets and provenance.
-	page, err := c.Search(ctx, format.SearchQuery{Query: "exponential backoff"}, format.Filters{})
+	page, err := c.Search(ctx, format.SearchQuery{Query: "exponential backoff"}, format.Filters{Since: format.AllHistory})
 	if err != nil || len(page.Hits) == 0 {
 		t.Fatalf("search: %v %v", page, err)
 	}
@@ -376,7 +379,7 @@ func TestRawByPathAndAttribution(t *testing.T) {
 	ctx := context.Background()
 	s := newServer(t)
 	s.ingestFixtures()
-	page, err := s.client.Search(ctx, format.SearchQuery{Query: "exponential backoff"}, format.Filters{})
+	page, err := s.client.Search(ctx, format.SearchQuery{Query: "exponential backoff"}, format.Filters{Since: format.AllHistory})
 	if err != nil || len(page.Hits) == 0 {
 		t.Fatalf("search: %v", err)
 	}
@@ -424,7 +427,7 @@ func TestHiddenConversationsLeftOut(t *testing.T) {
 	s := newServer(t)
 	s.ingestFixtures()
 	c := s.client
-	page, err := c.Search(ctx, format.SearchQuery{Query: "exponential backoff"}, format.Filters{})
+	page, err := c.Search(ctx, format.SearchQuery{Query: "exponential backoff"}, format.Filters{Since: format.AllHistory})
 	if err != nil || len(page.Hits) == 0 {
 		t.Fatalf("search: %v %v", page, err)
 	}
@@ -443,7 +446,7 @@ func TestHiddenConversationsLeftOut(t *testing.T) {
 	if hiddenN == 0 {
 		t.Fatal("nothing hidden")
 	}
-	page, err = c.Search(ctx, format.SearchQuery{Query: "exponential backoff"}, format.Filters{Limit: 100})
+	page, err = c.Search(ctx, format.SearchQuery{Query: "exponential backoff"}, format.Filters{Limit: 100, Since: format.AllHistory})
 	if err != nil {
 		t.Fatal(err)
 	}

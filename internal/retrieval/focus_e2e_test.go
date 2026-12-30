@@ -79,7 +79,7 @@ func TestFocusedReadLocalServerParity(t *testing.T) {
 			}{{"local", lb.Grep, lb.Read}, {"server", s.client.Grep, s.client.Read}}
 			var first format.Excerpt
 			for i, backend := range reads {
-				p, err := backend.grep(ctx, format.GrepQuery{Pattern: "rationale", Limit: 1}, format.Filters{})
+				p, err := backend.grep(ctx, format.GrepQuery{Pattern: "rationale", Limit: 1}, format.Filters{Since: format.AllHistory})
 				if err != nil || len(p.Hits) != 1 {
 					t.Fatalf("%s search: %+v %v", backend.name, p, err)
 				}

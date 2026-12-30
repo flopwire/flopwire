@@ -80,6 +80,7 @@ func limit(n int) int {
 // conversation and every subagent conversation below it. User is ignored:
 // the local index holds only the owner's data.
 func (b *Backend) filter(ctx context.Context, f format.Filters) (localindex.Filter, error) {
+	f.OpenSince()
 	out := localindex.Filter{Since: f.Since, Until: f.Until, ExcludeSubagents: f.ExcludeSubagents,
 		IncludeSuperseded: f.IncludeSuperseded, IncludeBranches: f.IncludeBranches, Tools: f.Tools}
 	for _, a := range format.List(f.Agent) {

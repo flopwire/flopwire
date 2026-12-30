@@ -211,9 +211,18 @@ func (a *API) search(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer cancel()
+	window := format.ApplyDefaultWindow(&f, time.Now())
 	meta := map[string]any{"mode": "ranked", "query": sq.Query, "offset": sq.Offset, "filters": f}
 	page, err := a.retrieval.Search(ctx, sq, f)
+	noteWindow(page, err, window)
 	a.answerHits(w, r, "search", meta, page, err)
+}
+
+// noteWindow says on the page that the default date window applied.
+func noteWindow(page *format.Page, err error, note string) {
+	if err == nil && page != nil && note != "" {
+		page.Notes = append(page.Notes, note)
+	}
 }
 
 func orZero(s string) string {
@@ -246,12 +255,19 @@ func (a *API) grep(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer cancel()
+	// A continuation binds its cursor to the exact filters, so a default that
+	// moves with the clock would invalidate the next page.
+	window := ""
+	if f.Since.Equal(format.AllHistory) || !gq.Continue && gq.Cursor == "" {
+		window = format.ApplyDefaultWindow(&f, time.Now())
+	}
 	meta := map[string]any{"mode": "grep", "query": gq.Pattern, "fixed": gq.Fixed, "case_sensitive": gq.CaseSensitive, "output": gq.Mode, "offset": gq.Offset, "filters": f}
 	if gq.Continue || gq.Cursor != "" {
 		meta["continuation"] = true
 		meta["resumed"] = gq.Cursor != ""
 	}
 	page, err := a.retrieval.Grep(ctx, gq, f)
+	noteWindow(page, err, window)
 	if err == nil && (gq.Continue || gq.Cursor != "") {
 		// A retained snapshot is not an authorization snapshot. Recheck the
 		// credential after retrieval as well, before auditing or emitting hits.
@@ -296,6 +312,7 @@ func (a *API) sessions(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	f.OpenSince()
 	v := r.URL.Query()
 	cursor := v.Get("cursor")
 	ctx, cancel, ok := budgetContext(w, r)

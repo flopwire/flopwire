@@ -86,7 +86,7 @@ func (h *harness) backupRestore(t *testing.T, r *result, d *device, needle strin
 	// The same queries answer the same on both servers: a live row, and a
 	// superseded one (needle's line was dropped by scenario e's rewrite).
 	for _, q := range [][]string{{d.codexNeedle}, {"--include-superseded", needle}, {needle}} {
-		args := append([]string{"grep", "--server", "--json", "-F"}, q...)
+		args := append([]string{"grep", "--server", "--json", "--since", "all", "-F"}, q...)
 		want, err := d.cli(args...)
 		if err != nil {
 			t.Fatal(err)
@@ -119,11 +119,11 @@ func (h *harness) backupRestore(t *testing.T, r *result, d *device, needle strin
 		}
 	}
 	var fr struct{ Hits []json.RawMessage }
-	out, _ = restored("grep", "--server", "--json", "-F", d.codexNeedle)
+	out, _ = restored("grep", "--server", "--json", "--since", "all", "-F", d.codexNeedle)
 	if err := json.Unmarshal([]byte(out), &fr); err != nil || len(fr.Hits) != 1 {
 		t.Fatalf("find on the restored server: %v %s", err, out)
 	}
-	if out, err = restored("search", "--server", "--json", "login", "test", "flake"); err != nil || !strings.Contains(out, "message_id") {
+	if out, err = restored("search", "--server", "--json", "--since", "all", "login", "test", "flake"); err != nil || !strings.Contains(out, "message_id") {
 		t.Fatalf("search on the restored server: %v %s", err, out)
 	}
 	// raw() reads restored chunks (and provisional tails) byte for byte.
