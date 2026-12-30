@@ -866,3 +866,28 @@ func TestSessionsHiddenPlanIndexed(t *testing.T) {
 		}
 	}
 }
+
+// Describing the sessions of a page reads those sessions, however many there
+// are.
+func TestSessionInfoScalingConstant(t *testing.T) {
+	perfguard.AssertScaling(t, perfguard.Constant, 500, 8, func(t testing.TB, n int) perfguard.Cost {
+		n = max(n, 5)
+		s, counter := perfCorpus(t, n, 1)
+		ctx := context.Background()
+		if _, err := s.Pool.Exec(ctx, `VACUUM ANALYZE`); err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		if err := s.Pool.QueryRow(ctx, `SELECT array_agg(id::text) FROM (SELECT id FROM conversations ORDER BY id LIMIT 5) x`).Scan(&ids); err != nil {
+			t.Fatal(err)
+		}
+		cost := perfguard.Measure(t, s.Pool, counter, func() {
+			infos, err := s.conversations(ctx, ids)
+			if err != nil || len(infos) != len(ids) {
+				t.Fatalf("%d of %d sessions: %v", len(infos), len(ids), err)
+			}
+		})
+		cost.Tables = map[string]perfguard.TableCost{"public.conversations": cost.Tables["public.conversations"]}
+		return cost
+	})
+}
