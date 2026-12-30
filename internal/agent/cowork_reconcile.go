@@ -12,6 +12,20 @@ import (
 	"github.com/flopwire/flopwire/internal/transcript"
 )
 
+// coworkReconcileRepeat is how long an acknowledged request is not sent again
+// unchanged. Reconciliation visits every key each minute, and the server runs
+// recursive lineage queries for each request. The repeat restores a server
+// ledger that lost the acknowledged state. Capture does not depend on it:
+// each upload authorization sends its own request.
+const coworkReconcileRepeat = time.Hour
+
+// coworkReconciled is the last acknowledged request of a session, sent by
+// reconciliation or by a capture, and the path rules it was decided under.
+type coworkReconciled struct {
+	digest, policy string
+	at             time.Time
+}
+
 // coworkOrigin recognizes a durable policy scope independently of current
 // discovery. CLI copies and a restart must not select user-scoped deletions.
 func (a *Agent) coworkOrigin(keys ...placeKey) bool {
@@ -37,6 +51,12 @@ func (a *Agent) acknowledgeCoworkPolicy(ctx context.Context, req *syncproto.Poli
 	if err != nil {
 		return nil, err
 	}
+	// Captures send requests too, and the server keeps the last one. Until this
+	// one is acknowledged, what the server holds is unknown.
+	sent := coworkReconciled{digest: digest, policy: a.policy().key, at: a.now()}
+	a.mu.Lock()
+	delete(a.coworkReconciled, req.SessionID)
+	a.mu.Unlock()
 	ack, err = a.cfg.CoworkPolicy.PolicyPlacements(ctx, req)
 	if err != nil {
 		return nil, err
@@ -68,6 +88,12 @@ func (a *Agent) acknowledgeCoworkPolicy(ctx context.Context, req *syncproto.Poli
 			return nil, err
 		}
 	}
+	a.mu.Lock()
+	if a.coworkReconciled == nil {
+		a.coworkReconciled = map[string]coworkReconciled{}
+	}
+	a.coworkReconciled[req.SessionID] = sent
+	a.mu.Unlock()
 	return ack, nil
 }
 
@@ -178,11 +204,21 @@ func (a *Agent) reconcileCoworkKey(ctx context.Context, key placeKey) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	rpcCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	_, err = a.acknowledgeCoworkPolicy(rpcCtx, req)
+	digest, err := syncproto.PolicyPlacementsDigest(req)
 	if err != nil {
 		return err
+	}
+	a.mu.Lock()
+	last, seen := a.coworkReconciled[req.SessionID]
+	unfinished := a.policyEnforcementErr != nil // an acknowledgement retries the local purge
+	a.mu.Unlock()
+	age := a.now().Sub(last.at)
+	if !seen || unfinished || last.digest != digest || last.policy != a.policy().key || age < 0 || age >= coworkReconcileRepeat {
+		rpcCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if _, err := a.acknowledgeCoworkPolicy(rpcCtx, req); err != nil {
+			return err
+		}
 	}
 	// The device-scoped ledger now owns this restriction. Do not leave an
 	// obsolete user-scoped deletion queued after successful reconciliation.
