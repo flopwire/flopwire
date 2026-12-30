@@ -3,6 +3,7 @@ package retrieval
 import (
 	"context"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -144,13 +145,6 @@ func TestGrepIntersectsUnknownPattern(t *testing.T) {
 	if err != nil || page.Truncated || page.Total != want || tr.count() != 1 {
 		t.Fatalf("total=%d want=%d truncated=%v intersected=%d err=%v", page.Total, want, page.Truncated, tr.count(), err)
 	}
-	// Few messages pass the filters: their ids are looked up instead.
-	small := f
-	small.Repo = "/src/repo1"
-	if page, err := traced.Grep(ctx, format.GrepQuery{Pattern: "zebra quartz", Limit: 500}, small); err != nil || page.Truncated || page.Total == 0 || page.Total >= want {
-		t.Fatalf("one repo: total=%d truncated=%v err=%v", page.Total, page.Truncated, err)
-	}
-	seen := tr.count()
 	f.Owner = "test-owner"
 	q := format.GrepQuery{Pattern: "zebra quartz", Limit: 500, Continue: true, Authority: "intersection-test"}
 	got := 0
@@ -165,8 +159,23 @@ func TestGrepIntersectsUnknownPattern(t *testing.T) {
 		}
 		q.Cursor = page.Scan.NextCursor
 	}
-	if got != want || tr.count() != seen+1 {
-		t.Fatalf("resumable: hits=%d want=%d intersected=%d", got, want, tr.count()-seen)
+	if got != want || tr.count() != 2 {
+		t.Fatalf("resumable: hits=%d want=%d intersected=%d", got, want, tr.count())
+	}
+
+	// A plan that calls for the id lookup: with few messages ordinary grep
+	// uses it and does not intersect. Resumable grep has no use for the ids.
+	chooseGrep = func(grepCandidatePlan, format.Filters) grepChoice { return grepProbesMetadata }
+	defer func() { chooseGrep = grepChoiceFor }()
+	f.Owner = ""
+	page, err = traced.Grep(ctx, format.GrepQuery{Pattern: "zebra quartz", Limit: 500}, f)
+	if err != nil || page.Truncated || page.Total != want || tr.count() != 2 || tr.lookups() != 1 {
+		t.Fatalf("lookup first: total=%d want=%d intersected=%d lookups=%d err=%v", page.Total, want, tr.count(), tr.lookups(), err)
+	}
+	f.Owner = "test-owner"
+	first := walkPage(t, traced, format.GrepQuery{Pattern: "zebra quartz", Limit: 5, Continue: true, Authority: "intersection-test-2"}, f)
+	if len(first.Hits) == 0 || tr.count() != 3 || tr.lookups() != 1 {
+		t.Fatalf("resumable: hits=%d intersected=%d lookups=%d", len(first.Hits), tr.count(), tr.lookups())
 	}
 }
 
@@ -190,10 +199,17 @@ func (p heapPlan) checked() (rows float64) {
 	return rows
 }
 
-// intersectionTrace counts candidate cursors that carry grepIntersection.
+// intersectionTrace counts candidate cursors that carry grepIntersection, and
+// lookups of the ids that pass the filters.
 type intersectionTrace struct {
-	mu sync.Mutex
-	n  int
+	mu     sync.Mutex
+	n, ids int
+}
+
+func (tr *intersectionTrace) lookups() int {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	return tr.ids
 }
 
 func (tr *intersectionTrace) count() int {
@@ -203,10 +219,13 @@ func (tr *intersectionTrace) count() int {
 }
 
 func (tr *intersectionTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
-	if strings.HasPrefix(data.SQL, "DECLARE") && strings.Contains(data.SQL, grepIntersection) {
-		tr.mu.Lock()
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	switch {
+	case strings.HasPrefix(data.SQL, "DECLARE") && strings.Contains(data.SQL, grepIntersection):
 		tr.n++
-		tr.mu.Unlock()
+	case strings.HasSuffix(data.SQL, " LIMIT "+strconv.Itoa(grepMetadataCap+1)):
+		tr.ids++
 	}
 	return ctx
 }

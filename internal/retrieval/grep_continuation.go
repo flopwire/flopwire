@@ -337,49 +337,34 @@ func (s *Store) startGrepWalk(ctx context.Context, w *grepWalk) error {
 		if planErr != nil {
 			return planErr
 		}
-		// intersects reports whether it set the candidates.
-		intersects := func() (bool, error) {
+		var iq *query
+		// This path does not use the ids that ordinary grep looks up first
+		// for few messages, so the order of the two does not matter here.
+		if intersect != grepIntersectsNever {
 			re := w.re
 			if w.query.Fixed {
 				re = nil
 			}
-			iq, err := grepIntersected(ctx, tx, q, re, oldest, deadline)
-			if err != nil || iq == nil {
-				return false, err
-			}
-			candidateSQL, candidateArgs = `SELECT m.id FROM `+iq.source()+` WHERE `+iq.sql()+order, iq.args
-			return true, nil
-		}
-		chosen := false
-		if intersect == grepIntersectsFirst {
-			if chosen, err = intersects(); err != nil {
+			if iq, err = grepIntersected(ctx, tx, q, re, oldest, deadline); err != nil {
 				return err
 			}
 		}
-		incomplete := false
 		switch {
-		case chosen:
+		case iq != nil:
+			candidateSQL, candidateArgs = `SELECT m.id FROM `+iq.source()+` WHERE `+iq.sql()+order, iq.args
 		case choice == grepReadsRange:
 			candidateSQL = grepRangeCandidates(q, w.filters, narrowedConversations, oldest, 0)
 			candidateArgs = q.args
-			chosen = true
-		case choice == grepProbesMetadata && len(narrowedConversations) > 0:
+		case choice == grepProbesMetadata && streams && len(narrowedConversations) > 0:
 			_, complete, metadataErr := grepMetadataCandidates(ctx, tx, w.filters, narrowedConversations)
 			if metadataErr != nil {
 				return metadataErr
 			}
-			incomplete = !complete
-			chosen = complete // few messages: the original query
-		}
-		if !chosen && intersect == grepIntersectsLast {
-			if chosen, err = intersects(); err != nil {
-				return err
-			}
-		}
-		if !chosen && incomplete && streams {
-			candidateSQL, candidateArgs, err = grepMetadataStreamQuery(w.filters, narrowedConversations, oldest, 0)
-			if err != nil {
-				return err
+			if !complete {
+				candidateSQL, candidateArgs, err = grepMetadataStreamQuery(w.filters, narrowedConversations, oldest, 0)
+				if err != nil {
+					return err
+				}
 			}
 		}
 	}
