@@ -197,12 +197,14 @@ func TestSchedulerFailingSourceDelaysOnlyItself(t *testing.T) {
 			return ok
 		})
 	}
+	// The good sources can finish before the bad one's first retry is due.
+	waitFor(t, "bad source retried", func() bool {
+		st := sc.Status()
+		return len(st.Failing) == 1 && st.Failing[0].Attempts >= 2
+	})
 	st := sc.Status()
 	if st.ServerDown || len(st.Failing) != 1 || st.Failing[0].Path != bad.Path || !strings.Contains(st.Failing[0].Error, "devin schema changed") {
 		t.Fatalf("status %+v", st)
-	}
-	if st.Failing[0].Attempts < 2 {
-		t.Fatalf("bad source retried %d times", st.Failing[0].Attempts)
 	}
 }
 
