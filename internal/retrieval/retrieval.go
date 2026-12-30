@@ -338,12 +338,20 @@ func sessionTree(q *query, session string) string {
 		SELECT id FROM tree))`
 }
 
+// searchedKinds is every kind the messages table admits except injected.
+const searchedKinds = `kind IN ('unknown','user','assistant','tool_call','tool_result','thinking','system','agent_message')`
+
 // hitFilters is filters for search and find: they also leave out injected
 // rows (CLAUDE.md, AGENTS.md, system reminders) unless f names kinds, as
 // the local index does (decision D6). Context and conversation show them.
 func hitFilters(q *query, f format.Filters) error {
 	if len(f.Kinds) == 0 {
 		q.where("m.kind<>'injected'")
+		if !f.Since.IsZero() {
+			// The same condition as a list, which messages_live_kind_ts_idx
+			// can look up.
+			q.where("m." + searchedKinds)
+		}
 	}
 	if len(f.Kinds) == 1 && f.Kinds[0] == "tool_call" {
 		// A constant lets generic prepared plans prove the partial trigram
@@ -720,10 +728,39 @@ func (s *Store) readTransaction(ctx context.Context, b time.Duration, opts pgx.T
 		defer cancel()
 		_ = tx.Rollback(rctx)
 	}()
-	if err := setTimeout(ctx, tx, b); err != nil {
+	if err := readSettings(ctx, tx, b); err != nil {
 		return cutShort(ctx, err)
 	}
 	return cutShort(ctx, fn(tx))
+}
+
+// readSettings sets the transaction's statement_timeout to d, and a plan for
+// each statement's own values: what a search costs depends on how much its
+// dates, kinds and words select, which a cached generic plan ignores.
+func readSettings(ctx context.Context, tx pgx.Tx, d time.Duration) error {
+	_, err := tx.Exec(ctx, `SELECT set_config('statement_timeout',$1,true),set_config('plan_cache_mode','force_custom_plan',true)`,
+		strconv.FormatInt(max(d.Milliseconds(), 1), 10))
+	return err
+}
+
+// boundedWorkMem is the least work_mem of the probes of a search that a start
+// time or a session bounds.
+const boundedWorkMem = "32MB"
+
+// boundedSettings prepares the transaction for the probes of a search whose
+// filters bound it. At the default 4MB of work_mem a bitmap over a large
+// table forgets which rows of a page matched and rechecks the whole page. A
+// parallel plan would take the larger memory once per worker and share its
+// bitmaps through /dev/shm, 64MB in a container by default, and a probe stops
+// too early to gain from workers. Ranking and grep read every match, gain
+// from workers, and keep the server's settings.
+func boundedSettings(ctx context.Context, tx pgx.Tx, f format.Filters) error {
+	if !searchBounded(f) {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `SELECT set_config('max_parallel_workers_per_gather','0',true),
+		set_config('work_mem',CASE WHEN pg_size_bytes(current_setting('work_mem'))<pg_size_bytes($1) THEN $1 ELSE current_setting('work_mem') END,true)`, boundedWorkMem)
+	return err
 }
 
 // setTimeout sets the transaction's statement_timeout to d.

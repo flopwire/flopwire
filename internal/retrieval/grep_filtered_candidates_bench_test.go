@@ -91,12 +91,12 @@ func BenchmarkGrepFilteredCandidates(b *testing.B) {
 					candidateSQL, candidateArgs := sql, args
 					if mode == "adaptive" && pattern != "zebracorn" {
 						planStart := time.Now()
-						useMetadata, err := grepPlanNeedsMetadata(ctx, tx, originalQuery, false, time.Now().Add(10*time.Second))
-						b.Logf("adaptive planning_ms=%.3f choose_metadata=%v error=%v", float64(time.Since(planStart).Microseconds())/1000, useMetadata, err)
+						choice, err := grepPlanChoice(ctx, tx, originalQuery, f, false, time.Now().Add(10*time.Second))
+						b.Logf("adaptive planning_ms=%.3f choose_metadata=%v error=%v", float64(time.Since(planStart).Microseconds())/1000, choice == grepProbesMetadata, err)
 						if err != nil {
 							b.Fatal(err)
 						}
-						if useMetadata {
+						if choice == grepProbesMetadata {
 							currentIDs, complete, err := grepMetadataCandidates(ctx, tx, f, convs)
 							if err != nil {
 								b.Fatal(err)

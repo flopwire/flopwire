@@ -298,7 +298,7 @@ func (s *Store) startGrepWalk(ctx context.Context, w *grepWalk) error {
 		return err
 	}
 	w.tx = tx
-	if err = setTimeout(ctx, tx, min(budget(ctx), time.Until(w.expires))); err != nil {
+	if err = readSettings(ctx, tx, min(budget(ctx), time.Until(w.expires))); err != nil {
 		return err
 	}
 	var narrowedConversations []string
@@ -323,16 +323,20 @@ func (s *Store) startGrepWalk(ctx context.Context, w *grepWalk) error {
 	// No SQL LIMIT: exhaustion means the frozen candidate set was traversed.
 	order := " ORDER BY m.ts DESC NULLS LAST,m.id"
 	if w.query.Sort == format.SortOldest {
-		order = " ORDER BY m.ts NULLS LAST,m.id"
+		order = " ORDER BY " + oldestFirst
 	}
 	candidateSQL, candidateArgs := `SELECT m.id FROM `+from+` WHERE `+q.sql()+order, q.args
 	if !w.query.Fixed && len(narrowedConversations) > 0 && grepMetadataUseful(w.filters) && grepMetadataStreamEligible(w.re) {
 		deadline := time.Now().Add(min(budget(ctx), time.Until(w.expires)))
-		broad, planErr := grepPlanNeedsMetadata(ctx, tx, q, w.query.Sort == format.SortOldest, deadline)
+		choice, planErr := grepPlanChoice(ctx, tx, q, w.filters, w.query.Sort == format.SortOldest, deadline)
 		if planErr != nil {
 			return planErr
 		}
-		if broad {
+		if choice == grepReadsRange {
+			candidateSQL = grepRangeCandidates(q, w.filters, narrowedConversations, w.query.Sort == format.SortOldest, 0)
+			candidateArgs = q.args
+		}
+		if choice == grepProbesMetadata {
 			_, complete, metadataErr := grepMetadataCandidates(ctx, tx, w.filters, narrowedConversations)
 			if metadataErr != nil {
 				return metadataErr

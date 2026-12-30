@@ -154,11 +154,15 @@ func (s *Store) Grep(ctx context.Context, gq format.GrepQuery, f format.Filters)
 			if err := setTimeout(ctx, tx, left); err != nil {
 				return err
 			}
-			textBroad, err := grepPlanNeedsMetadata(ctx, tx, q, gq.Sort == format.SortOldest, deadline)
+			choice, err := grepPlanChoice(ctx, tx, q, f, gq.Sort == format.SortOldest, deadline)
 			if err != nil {
 				return err
 			}
-			if textBroad {
+			if choice == grepReadsRange {
+				candidateSQL = grepRangeCandidates(q, f, narrowedConversations, gq.Sort == format.SortOldest, maxCandidates)
+				candidateArgs = q.args
+			}
+			if choice == grepProbesMetadata {
 				startupStage = "resolving filtered messages"
 				left = time.Until(deadline)
 				if left <= 0 {
@@ -392,6 +396,12 @@ func (s *Store) Grep(ctx context.Context, gq format.GrepQuery, f format.Filters)
 	return page, nil
 }
 
+// oldestFirst orders candidates by time, oldest first. Adding nothing to ts
+// keeps the planner from reading a single kind in the order of
+// messages_live_kind_ts_idx: it would walk all history for a pattern that
+// only recent messages match.
+const oldestFirst = `m.ts+interval '0' NULLS LAST,m.id`
+
 // grepCandidates selects the messages q's trigram conditions and filters
 // admit, by time, at most maxCandidates.
 //
@@ -411,7 +421,7 @@ func grepCandidates(q *query, oldest bool) string {
 func grepCandidatesLimit(q *query, oldest bool, limit int) string {
 	order := ` ORDER BY m.ts DESC NULLS LAST, m.id LIMIT `
 	if oldest {
-		order = ` ORDER BY m.ts NULLS LAST, m.id LIMIT `
+		order = ` ORDER BY ` + oldestFirst + ` LIMIT `
 	}
 	return `SELECT m.id FROM ` + from + ` WHERE ` + q.sql() + order + strconv.Itoa(limit)
 }
@@ -529,18 +539,7 @@ func (s *Store) Search(ctx context.Context, sq format.SearchQuery, f format.Filt
 	f.Sort = sort
 	searchCtx, cancel := context.WithTimeout(ctx, b)
 	defer cancel()
-	match, err := format.PlanSearch(searchCtx, sq.Query, sq.Matching, func(ctx context.Context, m format.SearchMatch, cap int) (int, error) {
-		q := &query{}
-		searchConditions(q, m)
-		if err := hitFilters(q, f); err != nil {
-			return 0, err
-		}
-		var n int
-		err := s.read(ctx, time.Until(searchDeadline(searchCtx)), func(tx pgx.Tx) error {
-			return tx.QueryRow(ctx, `SELECT count(*) FROM (SELECT m.id FROM `+from+` WHERE `+q.sql()+` LIMIT `+strconv.Itoa(cap)+`) matches`, q.args...).Scan(&n)
-		})
-		return n, err
-	})
+	match, err := format.PlanSearch(searchCtx, sq.Query, sq.Matching, s.searchProbe(searchDeadline(searchCtx), f))
 	var hits []format.Hit
 	var more bool
 	if err == nil {
@@ -636,15 +635,17 @@ func (s *Store) rank(ctx context.Context, b time.Duration, match format.SearchMa
 	case format.SortNewest:
 		order = ` ORDER BY m.ts DESC NULLS LAST, m.id LIMIT `
 	case format.SortOldest:
-		order = ` ORDER BY m.ts NULLS LAST, m.id LIMIT `
+		order = ` ORDER BY ` + oldestFirst + ` LIMIT `
 	}
 	err := s.read(ctx, b, func(tx pgx.Tx) error {
 		// Prompts and replies outrank tool calls and output that match as
 		// well (the local index weighs bm25 the same way).
-		rows, err := tx.Query(ctx, `SELECT `+hitCols+`,ts_rank_cd(m.tsv,websearch_to_tsquery('simple',`+tsq+`))
-			* CASE WHEN m.kind IN ('user','assistant','agent_message') THEN `+strconv.FormatFloat(conversationBoost, 'f', -1, 64)+` ELSE 1 END AS score,
-			m.content_sha,left(m.text,65536)
-			FROM `+from+` WHERE `+q.sql()+order+strconv.Itoa(window+1), q.args...)
+		// Only the page's rows load their text and attribution: a common word
+		// matches far more messages than a page holds.
+		rows, err := tx.Query(ctx, `SELECT `+hitCols+`,ranked.score,m.content_sha,left(m.text,65536)
+			FROM `+from+` JOIN (SELECT m.id,ts_rank_cd(m.tsv,websearch_to_tsquery('simple',`+tsq+`))
+			* CASE WHEN m.kind IN ('user','assistant','agent_message') THEN `+strconv.FormatFloat(conversationBoost, 'f', -1, 64)+` ELSE 1 END AS score
+			FROM `+from+` WHERE `+q.sql()+order+strconv.Itoa(window+1)+`) ranked ON ranked.id=m.id`+order+strconv.Itoa(window+1), q.args...)
 		if err != nil {
 			return err
 		}
