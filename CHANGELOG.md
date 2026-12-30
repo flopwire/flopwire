@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.8.0](https://github.com/flopwire/flopwire/compare/v0.7.1...v0.8.0) (2026-12-30)
+
+
+### Features
+
+* **search:** cover the last 14 days by default on the shared server ([#523](https://github.com/flopwire/flopwire/issues/523)) ([5b16cf1](https://github.com/flopwire/flopwire/commit/5b16cf16bf0e7007f55e06b40b9c08c8f614504f))
+
+
+### Performance Improvements
+
+* **agent:** do not resend acknowledged Cowork policy metadata ([#520](https://github.com/flopwire/flopwire/issues/520)) ([c744b2a](https://github.com/flopwire/flopwire/commit/c744b2a9e34c1983c738d8b5fc08e6b69f36a028))
+* **ingest:** pace commit evidence for large live conversations ([#521](https://github.com/flopwire/flopwire/issues/521)) ([6cc7816](https://github.com/flopwire/flopwire/commit/6cc78166326f27706263d1c6d33531feadbdce83))
+* **search:** read only the kinds and dates a search asks for ([#519](https://github.com/flopwire/flopwire/issues/519)) ([31617ab](https://github.com/flopwire/flopwire/commit/31617abb04d518d9ec16892a68b4fe5d8ad0417e))
+* **store:** turn off Postgres JIT for server connections ([#522](https://github.com/flopwire/flopwire/issues/522)) ([af599f1](https://github.com/flopwire/flopwire/commit/af599f1ad48b73459b7d5b0f26737667af113f1d))
+
 ## [0.7.1](https://github.com/flopwire/flopwire/compare/v0.7.0...v0.7.1) (2026-12-29)
 
 
