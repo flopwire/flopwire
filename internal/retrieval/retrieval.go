@@ -785,8 +785,7 @@ const boundedWorkMem = "32MB"
 // table forgets which rows of a page matched and rechecks the whole page. A
 // parallel plan would take the larger memory once per worker and share its
 // bitmaps through /dev/shm, 64MB in a container by default, and a probe stops
-// too early to gain from workers. Ranking and grep read every match, gain
-// from workers, and keep the server's settings.
+// too early to gain from workers. Ranking has rankSettings, grep grepSettings.
 //
 // A probe stops at a limit, so the planner may expect a scan of the whole
 // table to meet enough matches early. Messages lie in the table by age: a scan

@@ -577,16 +577,19 @@ func (s *Store) Search(ctx context.Context, sq format.SearchQuery, f format.Filt
 	defer cancel()
 	var match format.SearchMatch
 	var hits []format.Hit
-	var more bool
+	var more, capped bool
 	conversations, err := s.searchConversations(searchCtx, searchDeadline(searchCtx), f)
 	if err == nil {
 		match, err = format.PlanSearch(searchCtx, sq.Query, sq.Matching, s.searchProbe(searchDeadline(searchCtx), f, conversations))
 	}
 	if err == nil {
-		hits, more, err = s.rank(searchCtx, time.Until(searchDeadline(searchCtx)), match, sq.Offset, n, f, conversations)
+		hits, more, capped, err = s.rank(searchCtx, time.Until(searchDeadline(searchCtx)), match, sq.Offset, n, f, conversations)
 	}
 	if err == nil && match.Note != "" {
 		page.Notes = append(page.Notes, match.Note)
+	}
+	if err == nil && capped {
+		page.Notes = append(page.Notes, fmt.Sprintf("ranked only the newest %s matches; older and undated ones are left out — add terms or filters", format.Thousands(searchRankCap)))
 	}
 	if timedOut(err) {
 		page.Truncated = true
@@ -657,35 +660,64 @@ func (s *Store) hitSessions(ctx context.Context, hits []format.Hit) ([]format.Co
 // conversation turn outranks a log dump that matches as well.
 const conversationBoost = 1.5
 
+// searchRankCap is how many matches a search by relevance ranks, the newest.
+// Ranking a message loads its word vector, which mostly lies outside the
+// table: one read each, up to 1 ms from disk, and a common word can match
+// hundreds of thousands in two weeks. The local index, which ranks without
+// such reads, allows more. Tests lower it.
+var searchRankCap = 5000
+
+// rankSettings prepares the transaction for ranking, as boundedSettings does
+// for the probes, with the memory grep takes: a bitmap that forgets rows loads
+// the word vector of every message on a page to check it again.
+func rankSettings(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, raiseWorkMem+`,set_config('enable_seqscan','off',true),set_config('max_parallel_workers_per_gather','0',true)`, grepWorkMem)
+	return err
+}
+
 // rank returns hits offset..offset+n of a websearch query, identical texts
-// collapsed (copies counted among the rows read), and whether more follow.
-func (s *Store) rank(ctx context.Context, b time.Duration, match format.SearchMatch, offset, n int, f format.Filters, conversations []string) ([]format.Hit, bool, error) {
+// collapsed (copies counted among the rows read), whether more follow, and
+// whether matches older than the newest searchRankCap were left out.
+func (s *Store) rank(ctx context.Context, b time.Duration, match format.SearchMatch, offset, n int, f format.Filters, conversations []string) ([]format.Hit, bool, bool, error) {
 	q := &query{}
 	tsq := searchConditions(q, match)
 	if err := searchFilters(q, f, conversations); err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	terms := queryTerms(match.WebQuery())
 	// Read enough rows to fill the page after collapsing copies.
 	window := min((offset+n)*3+16, 3000)
 	var out []format.Hit
-	more := false
+	more, capped := false, false
+	// Order the matches by time and rank only those kept: the newest
+	// searchRankCap, or the page itself when time is the order asked for. One
+	// more tells whether any were left out. The index alone finds the matches
+	// of words; a phrase, or a word such as claude-code that parses to one,
+	// loads the vector of every candidate to check positions.
+	newest := ` ORDER BY m.ts DESC NULLS LAST, m.id LIMIT `
+	kept, keep := newest, searchRankCap
 	order := ` ORDER BY score DESC, m.ts DESC NULLS LAST, m.id LIMIT `
 	switch f.Sort {
 	case format.SortNewest:
-		order = ` ORDER BY m.ts DESC NULLS LAST, m.id LIMIT `
+		order, keep = newest, window+1
 	case format.SortOldest:
 		order = ` ORDER BY ` + oldestFirst + ` LIMIT `
+		kept, keep = order, window+1
 	}
 	err := s.read(ctx, b, func(tx pgx.Tx) error {
+		if err := rankSettings(ctx, tx); err != nil {
+			return err
+		}
 		// Prompts and replies outrank tool calls and output that match as
 		// well (the local index weighs bm25 the same way).
 		// Only the page's rows load their text and attribution: a common word
 		// matches far more messages than a page holds.
-		rows, err := tx.Query(ctx, `SELECT `+hitCols+`,ranked.score,m.content_sha,left(m.text,65536)
+		rows, err := tx.Query(ctx, `WITH matched AS MATERIALIZED (SELECT m.id,m.ts FROM `+q.source()+` WHERE `+q.sql()+kept+strconv.Itoa(keep+1)+`)
+			SELECT `+hitCols+`,ranked.score,m.content_sha,left(m.text,65536),(SELECT count(*) FROM matched)>`+strconv.Itoa(keep)+`
 			FROM `+messagesFirst+` JOIN (SELECT m.id,ts_rank_cd(m.tsv,websearch_to_tsquery('simple',`+tsq+`))
 			* CASE WHEN m.kind IN ('user','assistant','agent_message') THEN `+strconv.FormatFloat(conversationBoost, 'f', -1, 64)+` ELSE 1 END AS score
-			FROM `+q.source()+` WHERE `+q.sql()+order+strconv.Itoa(window+1)+`) ranked ON ranked.id=m.id`+order+strconv.Itoa(window+1), q.args...)
+			FROM (SELECT m.id FROM matched m`+kept+strconv.Itoa(keep)+`) kept
+			JOIN LATERAL (SELECT * FROM messages WHERE id=kept.id OFFSET 0) m ON true`+order+strconv.Itoa(window+1)+`) ranked ON ranked.id=m.id`+order+strconv.Itoa(window+1), q.args...)
 		if err != nil {
 			return err
 		}
@@ -698,7 +730,7 @@ func (s *Store) rank(ctx context.Context, b time.Duration, match format.SearchMa
 			var score float32
 			var sha []byte
 			var body string
-			h, err := scanHit(rows, &score, &sha, &body)
+			h, err := scanHit(rows, &score, &sha, &body, &capped)
 			if err != nil {
 				return err
 			}
@@ -729,7 +761,7 @@ func (s *Store) rank(ctx context.Context, b time.Duration, match format.SearchMa
 		}
 		return rows.Err()
 	})
-	return out, more, err
+	return out, more, capped && f.Sort != format.SortNewest && f.Sort != format.SortOldest, err
 }
 
 // Sessions lists conversations by last activity, newest first: those
