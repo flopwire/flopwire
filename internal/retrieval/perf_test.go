@@ -891,3 +891,37 @@ func TestSessionInfoScalingConstant(t *testing.T) {
 		return cost
 	})
 }
+
+// A search leaves out the caller's own session unless told otherwise. The
+// session's tree is worked out once per statement, in an init plan. A subplan
+// is charged to every message, and hides from the planner which way of reading
+// the messages is the cheapest.
+func TestSessionTreeRunsOnce(t *testing.T) {
+	s, _ := perfCorpus(t, 500, 2)
+	since := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	for name, f := range map[string]format.Filters{
+		"without the session": {ExcludeSession: "s1", Since: since},
+		"only the session":    {Session: "s1", Since: since},
+	} {
+		search, conv := &query{}, &query{}
+		if err := searchFilters(search, f, nil); err != nil {
+			t.Fatal(err)
+		}
+		grepConvWhere(conv, f)
+		for sql, args := range map[string][]any{
+			`SELECT m.id FROM ` + search.source() + ` WHERE ` + search.sql(): search.args,
+			grepConvQuery(conv, grepConvCap+1):                               conv.args,
+		} {
+			plan, err := perfguard.Explain(s.Pool, sql, args...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(plan, `"SubPlan"`) {
+				t.Errorf("%s: the tree is a subplan, charged to every row\nquery: %s\nplan:\n%s", name, sql, plan)
+			}
+			if !strings.Contains(plan, `"InitPlan"`) && strings.Contains(sql, "RECURSIVE") {
+				t.Errorf("%s: no init plan\nplan:\n%s", name, plan)
+			}
+		}
+	}
+}
