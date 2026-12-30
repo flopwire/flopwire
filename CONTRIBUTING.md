@@ -80,6 +80,11 @@ running app. Main uses a merge queue: a pull request with passing `test`,
 temporary branch with main and the pull requests ahead of it, and GitHub
 squash-merges it. `gh pr merge --auto` adds it to the queue.
 
+The queue runs every test again, except for a release pull request that
+changes only the version manifest and the changelog: it and the commit below
+it have passed them already. `scripts/ci-scope.py` holds the rule. The release
+workflow tests the tagged commit only when its required checks are missing.
+
 The full policy, including stacked pull requests, evidence, visual captures,
 merge and worktree cleanup, is in
 [docs/dev/pull-requests.md](docs/dev/pull-requests.md).

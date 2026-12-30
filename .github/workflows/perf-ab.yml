@@ -5,9 +5,11 @@ name: Perf A/B
 # release-please PR). Binary A is the baseline (scripts/perf-baseline.sh:
 # the newer of the latest v* tag and docs/perf/nightly-baseline), binary B
 # is the commit `ref`. Both run the acceptance parts in ABBA blocks on one
-# runner and one corpus; medians are compared. The job succeeds whatever
-# the verdict; callers act on the `verdict` output and the artifact
-# (summary.md, ab.json, ab.md and the run records).
+# corpus. Each pair of runs, one A and one B, has its own runner, so the
+# pairs run at the same time; the `bench` job then compares B with A within
+# each pair. It succeeds whatever the verdict, and fails when a pair did not
+# finish; callers act on the `verdict` output and the artifact (summary.md,
+# ab.json, ab.md and the run records).
 #
 # It only reads: the callers hold the issue and PR-comment tokens in jobs
 # that do not run the built binaries.
@@ -25,7 +27,7 @@ on:
         type: string
         default: ""
       runs:
-        description: "Runs per binary (ABBA blocks)"
+        description: "Runs per binary (ABBA blocks), each pair on its own runner"
         required: false
         type: string
         default: "3"
@@ -52,13 +54,40 @@ env:
   RUNS: ${{ inputs.runs }}
 
 jobs:
-  bench:
+  # Picks the baseline once: a tag pushed meanwhile must not split the pairs.
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    permissions:
-      contents: read
+    timeout-minutes: 5
     outputs:
-      verdict: ${{ steps.ab.outputs.verdict }}
+      sha: ${{ steps.base.outputs.sha }}
+      source: ${{ steps.base.outputs.source }}
+      pairs: ${{ steps.pairs.outputs.pairs }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Pick the baseline
+        id: base
+        env:
+          INPUT_BASELINE: ${{ inputs.baseline }}
+        run: |
+          scripts/perf-baseline.sh | tee -a "$GITHUB_OUTPUT"
+      - name: List the pairs
+        id: pairs
+        run: |
+          [[ "$RUNS" =~ ^[1-9]$ ]] || { echo "::error::runs must be 1 to 9"; exit 1; }
+          echo "pairs=$(seq 1 "$RUNS" | jq -cs .)" >>"$GITHUB_OUTPUT"
+
+  pair:
+    needs: plan
+    name: pair ${{ matrix.pair }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        pair: ${{ fromJSON(needs.plan.outputs.pairs) }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -69,15 +98,9 @@ jobs:
         with:
           go-version: "1.27.5"
           cache: true
-      - name: Pick the baseline
-        id: base
-        env:
-          INPUT_BASELINE: ${{ inputs.baseline }}
-        run: |
-          scripts/perf-baseline.sh | tee -a "$GITHUB_OUTPUT"
       - name: Build A (baseline) and B (the commit under test)
         env:
-          BASE: ${{ steps.base.outputs.sha }}
+          BASE: ${{ needs.plan.outputs.sha }}
         run: |
           git worktree add --detach "$RUNNER_TEMP/base" "$BASE"
           (cd "$RUNNER_TEMP/base" && go build -trimpath -o "$RUNNER_TEMP/flopwire-a" ./cmd/flopwire)
@@ -94,24 +117,55 @@ jobs:
           "$RUNNER_TEMP/flopwire-b" bench corpus --out "$RUNNER_TEMP/corpus" \
             --seed "$CORPUS_SEED" --size "$CORPUS_SIZE" --verify
           echo "corpus step: $(( $(date +%s) - start ))s"
-      - name: A/B bench
-        id: ab
+      - name: Run A and B
         env:
-          BASE: ${{ steps.base.outputs.sha }}
-          BASE_SOURCE: ${{ steps.base.outputs.source }}
+          BASE: ${{ needs.plan.outputs.sha }}
+          PAIR: ${{ matrix.pair }}
         run: |
-          start=$(date +%s)
-          head="$(git rev-parse HEAD)"
-          mkdir -p perf-out
           "$RUNNER_TEMP/flopwire-b" bench ab \
             --a "$RUNNER_TEMP/flopwire-a" --a-commit "$BASE" \
-            --b "$RUNNER_TEMP/flopwire-b" --b-commit "$head" \
+            --b "$RUNNER_TEMP/flopwire-b" --b-commit "$(git rev-parse HEAD)" \
             --home "$RUNNER_TEMP/corpus" --scratch "$RUNNER_TEMP/ab" \
-            --out perf-out --runs "$RUNS"
+            --out pair-out --pair "$PAIR"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.artifact }}-pair-${{ matrix.pair }}
+          path: pair-out/
+          retention-days: 14
+          if-no-files-found: error
+
+  bench:
+    needs: [plan, pair]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      verdict: ${{ steps.ab.outputs.verdict }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.5"
+          cache: true
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ${{ inputs.artifact }}-pair-*
+          path: ${{ runner.temp }}/pairs
+      - name: Compare
+        id: ab
+        env:
+          BASE_SOURCE: ${{ needs.plan.outputs.source }}
+          ARTIFACT: ${{ inputs.artifact }}
+        run: |
+          dirs=()
+          for n in $(seq 1 "$RUNS"); do dirs+=("$RUNNER_TEMP/pairs/$ARTIFACT-pair-$n"); done
+          go run ./cmd/flopwire bench ab-merge --out perf-out --pairs "$RUNS" "${dirs[@]}"
           {
             cat perf-out/ab.md
             echo
-            echo "Baseline source: $BASE_SOURCE. A/B step: $(( $(date +%s) - start ))s."
+            echo "Baseline source: $BASE_SOURCE."
           } | tee perf-out/summary.md >>"$GITHUB_STEP_SUMMARY"
           verdict="$(jq -r .verdict perf-out/ab.json)"
           echo "verdict=$verdict" >>"$GITHUB_OUTPUT"

@@ -226,6 +226,130 @@ func TestBenchABBaselineFailed(t *testing.T) {
 	}
 }
 
+// writePairs writes what bench ab --pair leaves for each pair.
+func writePairs(t *testing.T, a, b []*accRecord) []string {
+	t.Helper()
+	var dirs []string
+	for i := range a {
+		dir := t.TempDir()
+		a[i].Flopwire.Commit, b[i].Flopwire.Commit = "aaaa", "bbbb"
+		runs := []abRun{{Side: "B", N: i + 1, Record: b[i]}, {Side: "A", N: i + 1, Record: a[i]}}
+		for name, v := range map[string]any{"ab.json": summarizeAB(runs, 0.2), abRunsFile: runs} {
+			data, err := json.Marshal(v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, name), data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		dirs = append(dirs, dir)
+	}
+	return dirs
+}
+
+func mergePairs(t *testing.T, dirs []string) (*abSummary, string, error) {
+	t.Helper()
+	out := t.TempDir()
+	var buf bytes.Buffer
+	if err := benchABMerge(append([]string{"--out", out, "--pairs", strconv.Itoa(len(dirs))}, dirs...), &buf); err != nil {
+		return nil, "", err
+	}
+	var s abSummary
+	if err := readABFile(filepath.Join(out, "ab.json"), &s); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"A.json", "B.json", "A-1.json", "B-" + strconv.Itoa(len(dirs)) + ".json"} {
+		if _, err := os.Stat(filepath.Join(out, name)); err != nil && s.Verdict != verdictBaselineFailed {
+			t.Error(err)
+		}
+	}
+	return &s, buf.String(), nil
+}
+
+// Pairs from machines of different speed are compared within each pair, so
+// a slow machine neither hides a regression nor makes one.
+func TestBenchABMergePairs(t *testing.T) {
+	pass := func(w ...float64) []*accRecord {
+		var out []*accRecord
+		for _, v := range w {
+			out = append(out, abRecord(v, 50, "PASS", 12))
+		}
+		return out
+	}
+	for _, c := range []struct {
+		name    string
+		a, b    []*accRecord
+		verdict string
+		change  float64
+		flag    string
+	}{
+		{"same builds, machines differ", pass(60, 90, 120), pass(61, 89, 121), verdictClean, 1.0 / 120, ""},
+		{"30% slower on every machine", pass(60, 90, 120), pass(78, 117, 156), verdictRegressed, 0.3, "**REGRESSED**"},
+		{"slower on two machines, not on the third", pass(60, 90, 120), pass(90, 130, 119), verdictClean, 40.0 / 90, "noise (not in every pair)"},
+		{"below the minimum change", pass(10, 12, 14), pass(14, 17, 20), verdictClean, 0.4166, ""},
+	} {
+		s, md, err := mergePairs(t, writePairs(t, c.a, c.b))
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		m := metricOf(s, "index.wall")
+		if s.Verdict != c.verdict || m.Change < c.change-0.001 || m.Change > c.change+0.001 || s.Runs != 3 {
+			t.Errorf("%s: verdict %s, change %.3f, %d runs; want %s, %.3f, 3", c.name, s.Verdict, m.Change, s.Runs, c.verdict, c.change)
+		}
+		if !strings.Contains(md, "each pair on its own runner") || !strings.Contains(md, c.flag) {
+			t.Errorf("%s: markdown lacks %q:\n%s", c.name, c.flag, md)
+		}
+	}
+	// A check that fails in one pair of B regresses.
+	b := pass(60, 90, 120)
+	b[1] = abRecord(90, 50, "FAIL", 0)
+	if s, _, err := mergePairs(t, writePairs(t, pass(60, 90, 120), b)); err != nil || s.Verdict != verdictRegressed {
+		t.Errorf("failed check: %+v, %v", s, err)
+	}
+}
+
+// A pair that is missing, repeated or of another commit is an error: the
+// gate must not pass on part of the runs.
+func TestBenchABMergeRefusesPartialRuns(t *testing.T) {
+	three := func() []*accRecord {
+		return []*accRecord{abRecord(60, 50, "PASS", 12), abRecord(90, 50, "PASS", 12), abRecord(120, 50, "PASS", 12)}
+	}
+	dirs := writePairs(t, three(), three())
+	var buf bytes.Buffer
+	if err := benchABMerge([]string{"--out", t.TempDir(), "--pairs", "3", dirs[0], dirs[1]}, &buf); err == nil {
+		t.Error("two of three pairs merged")
+	}
+	if _, _, err := mergePairs(t, []string{dirs[0], dirs[1], dirs[1]}); err == nil {
+		t.Error("a repeated pair merged")
+	}
+	if _, _, err := mergePairs(t, []string{dirs[0], dirs[1], t.TempDir()}); err == nil {
+		t.Error("an empty pair merged")
+	}
+	edit := func(dir string, f func(*abSummary)) {
+		var s abSummary
+		if err := readABFile(filepath.Join(dir, "ab.json"), &s); err != nil {
+			t.Fatal(err)
+		}
+		f(&s)
+		data, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "ab.json"), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	edit(dirs[2], func(s *abSummary) { s.A.Commit = "cccc" })
+	if _, _, err := mergePairs(t, dirs); err == nil {
+		t.Error("another baseline merged")
+	}
+	edit(dirs[2], func(s *abSummary) { s.A.Commit = "aaaa"; s.Verdict, s.Error = verdictBaselineFailed, "no such flag" })
+	if s, md, err := mergePairs(t, dirs); err != nil || s.Verdict != verdictBaselineFailed || !strings.Contains(md, "no such flag") {
+		t.Errorf("failed baseline: %+v, %v", s, err)
+	}
+}
+
 // TestABOrderBalanced: runs come in ABBA blocks, so A does not always run
 // first (onto a colder cache) and each side leads equally often.
 func TestABOrderBalanced(t *testing.T) {
