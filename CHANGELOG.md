@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.3](https://github.com/flopwire/flopwire/compare/v0.8.2...v0.8.3) (2026-12-30)
+
+
+### Performance Improvements
+
+* **ingest:** look up only a session's tree when its policy changes ([#533](https://github.com/flopwire/flopwire/issues/533)) ([0c0c1f1](https://github.com/flopwire/flopwire/commit/0c0c1f10401eb97e4a144dc8852f2b249cdc5ffe))
+
 ## [0.8.2](https://github.com/flopwire/flopwire/compare/v0.8.1...v0.8.2) (2026-12-30)
 
 
