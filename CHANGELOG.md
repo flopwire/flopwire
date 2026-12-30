@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.8.2](https://github.com/flopwire/flopwire/compare/v0.8.1...v0.8.2) (2026-12-30)
+
+
+### Performance Improvements
+
+* **search:** look up a page's sessions by index ([#529](https://github.com/flopwire/flopwire/issues/529)) ([4741c71](https://github.com/flopwire/flopwire/commit/4741c711e13d6dd77da689d18b5f2f51263e9d21))
+* **search:** rank only the newest 5,000 matches ([#528](https://github.com/flopwire/flopwire/issues/528)) ([2aa6a64](https://github.com/flopwire/flopwire/commit/2aa6a641a82b992aaac30262694b90dfa99a5cd8))
+
 ## [0.8.1](https://github.com/flopwire/flopwire/compare/v0.8.0...v0.8.1) (2026-12-30)
 
 
