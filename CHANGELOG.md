@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.6](https://github.com/flopwire/flopwire/compare/v0.8.5...v0.8.6) (2027-01-01)
+
+
+### Performance Improvements
+
+* **transcript:** prime ReadRecorder from anchor offset instead of zero ([#539](https://github.com/flopwire/flopwire/issues/539)) ([4f13f1b](https://github.com/flopwire/flopwire/commit/4f13f1b0ae95ddd55f3aad587c60288a40480a4e))
+
 ## [0.8.5](https://github.com/flopwire/flopwire/compare/v0.8.4...v0.8.5) (2026-12-30)
 
 
