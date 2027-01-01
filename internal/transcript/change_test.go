@@ -483,3 +483,88 @@ func TestExtendWatermarkIncrementalMatchesFull(t *testing.T) {
 		t.Fatalf("ExtendWatermark mismatch:\ngot:  %x (state %d bytes)\nwant: %x (state %d bytes)", ext.ContentHash, len(ext.HashState), want.ContentHash, len(want.HashState))
 	}
 }
+
+type countingReaderAt struct {
+	r         io.ReaderAt
+	totalRead int64
+	maxRead   int
+}
+
+func (c *countingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	n, err := c.r.ReadAt(p, off)
+	c.totalRead += int64(n)
+	if n > c.maxRead {
+		c.maxRead = n
+	}
+	return n, err
+}
+
+func TestNewReadRecorderFromBoundedPrime(t *testing.T) {
+	const totalLen = (2 << 20) + 4096
+	data := make([]byte, totalLen)
+	for i := range data {
+		data[i] = byte('a' + (i*31+i/97)%26)
+	}
+	id := Identity{ID: FileID{1, 2}, Size: totalLen, CTime: 2}
+	sampledAt := time.Unix(0, 2e12)
+	want, err := NewWatermark(bytes.NewReader(data), id, sampledAt, Cursor{Offset: totalLen})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	starts := []int64{
+		0,
+		HeadHashLen / 2,
+		HeadHashLen + 100,
+		AnchorLen + 100,
+		2 << 20,
+	}
+	for _, start := range starts {
+		t.Run(fmt.Sprintf("start=%d", start), func(t *testing.T) {
+			var prev *Watermark
+			if start > 0 {
+				w, err := NewWatermark(bytes.NewReader(data[:start]), Identity{ID: FileID{1, 2}, Size: start, CTime: 1}, time.Unix(0, 1e12), Cursor{Offset: start})
+				if err != nil {
+					t.Fatal(err)
+				}
+				prev = &w
+			}
+
+			cr := &countingReaderAt{r: bytes.NewReader(data)}
+			rec, err := NewReadRecorderFrom(cr, prev)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cr.totalRead > HeadHashLen+AnchorLen {
+				t.Errorf("prime totalRead=%d exceeds HeadHashLen+AnchorLen=%d", cr.totalRead, HeadHashLen+AnchorLen)
+			}
+			if cr.maxRead > AnchorLen {
+				t.Errorf("prime maxRead=%d exceeds AnchorLen=%d", cr.maxRead, AnchorLen)
+			}
+
+			cr.totalRead, cr.maxRead = 0, 0
+			buf := make([]byte, 64<<10)
+			for off := start; off < totalLen; {
+				chunk := buf[:min(len(buf), int(totalLen-off))]
+				n, err := rec.ReadAt(chunk, off)
+				if err != nil && !errors.Is(err, io.EOF) {
+					t.Fatal(err)
+				}
+				if n == 0 {
+					t.Fatalf("short read at offset %d", off)
+				}
+				off += int64(n)
+			}
+			got, err := rec.Watermark(id, sampledAt, Cursor{Offset: totalLen})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !got.Equal(want) {
+				t.Fatalf("watermark mismatch:\ngot:  %+v\nwant: %+v", got, want)
+			}
+			if cr.totalRead != totalLen-start {
+				t.Errorf("suffix+watermark totalRead=%d, want %d", cr.totalRead, totalLen-start)
+			}
+		})
+	}
+}
