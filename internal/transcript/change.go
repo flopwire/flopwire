@@ -332,7 +332,8 @@ func NewReadRecorderFrom(r io.ReaderAt, prev *Watermark) (*ReadRecorder, error) 
 	if prev != nil {
 		start = prev.Offset
 	}
-	rr := &ReadRecorder{r: r, winStart: max(0, start-AnchorLen)}
+	anchorStart := max(0, start-AnchorLen)
+	rr := &ReadRecorder{r: r, winStart: anchorStart}
 	if prev == nil || prev.Offset == 0 {
 		rr.hash = sha256.New()
 		rr.hashOff = 0
@@ -347,9 +348,9 @@ func NewReadRecorderFrom(r io.ReaderAt, prev *Watermark) (*ReadRecorder, error) 
 	if _, err := rr.ReadAt(head, 0); err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
 	}
-	if n := start - rr.winStart; n > 0 {
+	if n := start - anchorStart; n > 0 {
 		pre := make([]byte, n)
-		if _, err := rr.ReadAt(pre, rr.winStart); err != nil && !errors.Is(err, io.EOF) {
+		if _, err := rr.ReadAt(pre, anchorStart); err != nil && !errors.Is(err, io.EOF) {
 			return nil, err
 		}
 	}
