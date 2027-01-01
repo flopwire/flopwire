@@ -1,5 +1,5 @@
 # Per-category byte accounting over the sampled files; extrapolates by size stratum.
-import json,os,sys,collections
+import json,os,collections
 CAP=4096
 def slen(x):
     if x is None: return 0
